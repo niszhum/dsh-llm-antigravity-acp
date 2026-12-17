@@ -1,0 +1,8 @@
+node_modules/
+*.tgz
+*.tsbuildinfo
+.DS_Store
+
+# 仅本地维护的内部决策笔记与日志，不随公开仓库发布
+.agents/
+*.log
