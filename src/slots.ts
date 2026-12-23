@@ -49,6 +49,8 @@ export interface AccountSlot {
   disabledModels: string[] | undefined
   /** Pending Google account verification (Cloud Code 403 `VALIDATION_REQUIRED`), if any. */
   verification?: { message: string; url: string | undefined; at: number } | undefined
+  /** A failed prompt invalidates any positive quota read already in flight. */
+  relogin?: { message: string; at: number; notSignedIn?: true } | undefined
   /** Tokens reported for this account since the provider process started. */
   usage: { inputTokens: number; outputTokens: number; totalTokens: number }
 }
@@ -102,9 +104,10 @@ export function rebaseSlot(slot: AccountSlot, layout: AccountLayout): boolean {
 }
 
 /**
- * Whether upstream marked one model disabled on an account. Gemini 4 flagship
- * families (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`)
- * are listed by family name, so one family entry covers every variant of that family.
+ * Whether upstream marked one model disabled on an account. Gemini flagship
+ * families (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`,
+ * `gemini-4-argon`, `gemini-helium`) are listed by family name, so one family
+ * entry covers every variant of that family.
  * @param slot - account slot.
  * @param model - model asked about.
  * @returns true when the account's own report disables the model.

@@ -18,11 +18,11 @@
  * @module dsh-llm-antigravity-acp/cloudcode
  */
 
-import { proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
+import { accountEnv, proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
 import { EFFORTS, type Effort } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
-import type { CommandRunner } from './preflight.ts'
+import { usageCommand, type CommandRunner } from './preflight.ts'
 import type { QuotaBucket, QuotaGroup } from './quota.ts'
 
 /** Normalized subscription tier of an Antigravity account. */
@@ -36,42 +36,6 @@ export const CLOUD_CODE_HOSTS = [
 
 /** Official Hub egress User-Agent matching installed Antigravity 2.29.0 (`cl=1013060670`). */
 export const OFFICIAL_HUB_USER_AGENT = 'antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)'
-
-const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token'
-
-/** One installed-app OAuth client used to refresh an Antigravity token. */
-export interface OAuthClientCredential {
-  id: string
-  secret: string
-}
-
-/**
- * Read OAuth clients from `DSH_ANTIGRAVITY_OAUTH_CLIENTS` (JSON array of `{ id, secret }`).
- * No client credentials ship in this repository: Google's installed-app OAuth clients
- * must be supplied by the operator via the account or process environment.
- */
-export function configuredOAuthClients(env?: NodeJS.ProcessEnv): OAuthClientCredential[] {
-  const sources = env !== undefined && env !== process.env ? [env, process.env] : [process.env]
-  for (const source of sources) {
-    const raw = source.DSH_ANTIGRAVITY_OAUTH_CLIENTS
-    if (typeof raw !== 'string' || raw.trim().length === 0) continue
-    try {
-      const parsed: unknown = JSON.parse(raw)
-      if (!Array.isArray(parsed)) continue
-      const clients = parsed.flatMap((entry: unknown): OAuthClientCredential[] => {
-        if (entry === null || typeof entry !== 'object') return []
-        const record = entry as Record<string, unknown>
-        const id = typeof record.id === 'string' ? record.id.trim() : ''
-        const secret = typeof record.secret === 'string' ? record.secret.trim() : ''
-        return id.length > 0 && secret.length > 0 ? [{ id, secret }] : []
-      })
-      if (clients.length > 0) return clients
-    } catch {
-      // Malformed JSON falls through to the next environment source.
-    }
-  }
-  return []
-}
 
 const TOKEN_REFRESH_SKEW_MS = 5 * 60_000
 const REQUEST_TIMEOUT_MS = 15_000
@@ -191,7 +155,7 @@ export async function readAccountOAuthCredential(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
 ): Promise<StoredOAuthCredential | undefined> {
-  const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
+  const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
   return raw === undefined ? undefined : parseStoredOAuthCredential(raw)
 }
 
@@ -235,33 +199,75 @@ export function createCloudCodeTransport(run: CommandRunner): CloudCodeTransport
   }
 }
 
-async function refreshAccessToken(
-  refreshToken: string,
-  transport: CloudCodeTransport,
-  env?: NodeJS.ProcessEnv,
-): Promise<string | undefined> {
-  for (const client of configuredOAuthClients(env)) {
-    const form = new URLSearchParams({
-      client_id: client.id,
-      client_secret: client.secret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }).toString()
+// Renewal belongs to the signed-in CLI. Never bundle an OAuth client secret,
+// submit a refresh token ourselves, or pass either one on a command line.
+function renewOnce(options: {
+  layout: AccountLayout
+  binary?: string | undefined
+  version?: string | undefined
+  runCommand: CommandRunner
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+}, previous: StoredOAuthCredential) {
+  let attempted = false
+  return async (): Promise<string | undefined> => {
+    if (attempted || !options.binary || !previous.refreshToken || !options.env) return undefined
+    attempted = true
     try {
-      const res = await transport(
-        OAUTH_TOKEN_URL,
-        { 'content-type': 'application/x-www-form-urlencoded' },
-        form,
-        env,
-      )
-      const body = asRecord(res.body)
-      if (res.status >= 200 && res.status < 300 && typeof body?.access_token === 'string' && body.access_token.length > 0) {
-        return body.access_token
-      }
+      const result = await options.runCommand(usageCommand(options.binary, options.version), 45_000, options.env)
+      if (result.code !== 0) return undefined
+      const fresh = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
+      if (!fresh?.accessToken || fresh.accessToken === previous.accessToken) return undefined
+      if (previous.email && fresh.email !== previous.email) return undefined
+      return fresh.accessToken
     } catch {
-      // Try next candidate OAuth client.
+      return undefined
     }
   }
+}
+
+const ENTERPRISE_TIER_WORD = /(?:^|[-_\s])(?:enterprise|business|workspace|teams?|paygo|standard|vertex)(?:[-_\s]|$)/
+const ENTERPRISE_TIER_PREFIX = /^(?:ws|gcp|ge)[-_]/
+const ENTERPRISE_TIER_PHRASE = /pay[-_\s]+as[-_\s]+you[-_\s]+go|expanded[-_\s]+access/
+
+/**
+ * Resolve a recognized `loadCodeAssist` tier id or display name into a
+ * canonical tier, returning `undefined` when the string does not match any
+ * known plan.
+ *
+ * Enterprise, Google Workspace, Gemini Teams, and Pay-As-You-Go identifiers
+ * are matched before consumer `pro` / `premium` / `ultra` / `starter` keywords
+ * so plans like `ws-gemini-teams-premium-tier`, `ws-ai-ultra-business-tier`,
+ * `ge-workspace-business-starter-tier`, and `gcp-ge-edu-pro-tier` are never
+ * misclassified as personal consumer subscriptions.
+ * @param raw - raw tier id or display name.
+ * @returns canonical tier, or `undefined` when unrecognized.
+ */
+export function resolveKnownSubscriptionTier(raw: string | undefined): SubscriptionTier | undefined {
+  const lower = (raw ?? '').trim().toLowerCase()
+  if (lower.length === 0) return undefined
+  if (
+    ENTERPRISE_TIER_PREFIX.test(lower)
+    || ENTERPRISE_TIER_WORD.test(lower)
+    || ENTERPRISE_TIER_PHRASE.test(lower)
+    || lower.includes('enterprise')
+    || lower.includes('workspace')
+    || lower.includes('business')
+    || lower.includes('paygo')
+    || lower.includes('vertex')
+  ) {
+    return 'ENTERPRISE'
+  }
+  if (lower.includes('ultra') || lower.includes('helium')) return 'ULTRA'
+  if (
+    lower.includes('free')
+    || lower.includes('starter')
+    || lower.includes('unlicensed')
+    || /(?:^|[-_\s])plus(?:[-_\s]|$)/.test(lower)
+  ) {
+    return 'FREE'
+  }
+  if (lower.includes('pro') || lower.includes('premium') || lower.includes('advanced')) return 'PRO'
   return undefined
 }
 
@@ -273,21 +279,67 @@ async function refreshAccessToken(
  * @returns canonical tier, or `'FREE'` when unrecognized.
  */
 export function normalizeSubscriptionTier(raw: string | undefined): SubscriptionTier {
-  const lower = (raw ?? '').trim().toLowerCase()
-  if (lower.length === 0) return 'FREE'
-  if (lower.includes('ultra') || lower.includes('helium')) return 'ULTRA'
-  if (lower.includes('free') || lower.includes('starter')) return 'FREE'
-  if (lower.includes('pro') || lower.includes('premium') || lower.includes('advanced')) return 'PRO'
-  if (
-    lower.includes('enterprise')
-    || lower.includes('standard')
-    || lower.includes('business')
-    || lower.startsWith('gcp_')
-    || lower.includes('vertex')
-  ) {
-    return 'ENTERPRISE'
+  return resolveKnownSubscriptionTier(raw) ?? 'FREE'
+}
+
+function meaningfulTierName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.toLowerCase() === 'antigravity') return undefined
+  return trimmed
+}
+
+function defaultSubscriptionName(rawTier: string | undefined, tier: SubscriptionTier): string {
+  const lower = (rawTier ?? '').trim().toLowerCase()
+  if (/(?:^|[-_\s])teams?(?:[-_\s]|$)/.test(lower)) {
+    if (lower.includes('premium')) return 'Gemini Teams Premium'
+    if (lower.includes('standard')) return 'Gemini Teams Standard'
+    return 'Gemini Teams'
   }
-  return 'FREE'
+  if (lower.includes('ultra') && (lower.includes('business') || lower.includes('workspace') || lower.startsWith('ws-') || lower.startsWith('ws_'))) {
+    return 'Google AI Ultra for Business'
+  }
+  if (lower.includes('paygo') || /pay[-_\s]+as[-_\s]+you[-_\s]+go/.test(lower)) {
+    if (lower.includes('workspace') || lower.includes('agy-business') || lower.includes('agy_business')) {
+      return 'Workspace Pay-As-You-Go'
+    }
+    return 'Gemini Enterprise Pay-as-you-go'
+  }
+  if (/expanded[-_\s]+access/.test(lower)) return 'Google AI Expanded Access'
+  if (lower.includes('workspace')) {
+    if (lower.includes('enterprise')) {
+      if (lower.includes('plus')) return 'Google Workspace Enterprise Plus'
+      if (lower.includes('standard')) return 'Google Workspace Enterprise Standard'
+      if (lower.includes('starter')) return 'Google Workspace Enterprise Starter'
+      return 'Google Workspace Enterprise'
+    }
+    if (lower.includes('business')) {
+      if (lower.includes('plus')) return 'Google Workspace Business Plus'
+      if (lower.includes('standard')) return 'Google Workspace Business Standard'
+      if (lower.includes('starter')) return 'Google Workspace Business Starter'
+      return 'Google Workspace Business'
+    }
+    return 'Google Workspace'
+  }
+  if (/^gcp[-_]ge[-_]/.test(lower)) {
+    if (lower.includes('ultra')) return 'Gemini Enterprise Ultra'
+    if (lower.includes('plus')) return 'Gemini Enterprise Plus'
+    if (lower.includes('edu')) return 'Gemini Enterprise for Education'
+    if (lower.includes('frontline')) return 'Gemini Enterprise Frontline'
+    if (lower.includes('standard')) return 'Gemini Enterprise Standard'
+    return 'Gemini Enterprise'
+  }
+  if (/^ge[-_]business/.test(lower)) {
+    if (lower.includes('premium')) return 'Gemini Enterprise Business Premium'
+    if (lower.includes('trial')) return 'Gemini Enterprise Business Trial'
+    return 'Gemini Enterprise Business'
+  }
+  if (/^ge[-_]essentials/.test(lower)) return 'Gemini Enterprise Essentials'
+  if (/^g1[-_]plus/.test(lower)) return 'Google AI Plus'
+  if (tier === 'ULTRA') return 'Google AI Ultra'
+  if (tier === 'PRO') return 'Google AI Pro'
+  if (tier === 'ENTERPRISE') return 'Enterprise'
+  return 'Free / Starter'
 }
 
 /**
@@ -310,26 +362,30 @@ export function parseLoadCodeAssist(body: unknown): {
   const currentTier = asRecord(data.currentTier)
   const allowedTiers = Array.isArray(data.allowedTiers) ? data.allowedTiers.map(asRecord).filter((t): t is Record<string, unknown> => t !== undefined) : []
 
-  const tierString = (tier: Record<string, unknown> | undefined): string | undefined => {
+  const tierIdOf = (tier: Record<string, unknown> | undefined): string | undefined => {
     if (tier === undefined) return undefined
     if (typeof tier.id === 'string' && tier.id.trim().length > 0) return tier.id.trim()
-    if (typeof tier.name === 'string' && tier.name.trim().length > 0) return tier.name.trim()
     return undefined
   }
+  const paidId = tierIdOf(paidTier)
+  const paidName = meaningfulTierName(paidTier?.name)
+  const currentId = tierIdOf(currentTier)
+  const currentName = meaningfulTierName(currentTier?.name)
+  const defaultAllowed = allowedTiers.find(t => t.id === 'free-tier' || t.isDefault === true)
+  const allowedId = tierIdOf(defaultAllowed)
 
-  const rawTier = tierString(paidTier)
-    ?? tierString(currentTier)
-    ?? tierString(allowedTiers.find(t => t.id === 'free-tier' || t.isDefault === true))
-    ?? 'free-tier'
+  const subscriptionTier = resolveKnownSubscriptionTier(paidId)
+    ?? resolveKnownSubscriptionTier(paidName)
+    ?? resolveKnownSubscriptionTier(currentId)
+    ?? resolveKnownSubscriptionTier(currentName)
+    ?? normalizeSubscriptionTier(allowedId)
 
-  const subscriptionTier = normalizeSubscriptionTier(rawTier)
-  const paidName = typeof paidTier?.name === 'string' && paidTier.name.trim().length > 0 ? paidTier.name.trim() : undefined
-  const currentName = typeof currentTier?.name === 'string' && currentTier.name.trim().length > 0 ? currentTier.name.trim() : undefined
-  const subscriptionName = paidName
-    ?? (subscriptionTier === 'ULTRA' ? 'Google AI Ultra'
-      : subscriptionTier === 'PRO' ? 'Google AI Pro'
-        : subscriptionTier === 'ENTERPRISE' ? 'Enterprise'
-          : currentName && currentName.toLowerCase() !== 'antigravity' ? currentName : 'Free / Starter')
+  const rawPrimary = paidTier !== undefined
+    ? (paidId ?? paidName)
+    : (currentId ?? currentName ?? allowedId)
+  const subscriptionName = paidTier !== undefined
+    ? (paidName ?? defaultSubscriptionName(rawPrimary, subscriptionTier))
+    : (currentName ?? defaultSubscriptionName(rawPrimary, subscriptionTier))
 
   return {
     ...(projectId !== undefined ? { projectId } : {}),
@@ -390,7 +446,7 @@ function isGroupArgon(group: { displayName: string; buckets: readonly QuotaBucke
 }
 
 function isGroupThirdParty(group: { displayName: string; buckets: readonly QuotaBucket[] }): boolean {
-  if (/claude|gpt|3p/i.test(group.displayName)) return true
+  if (/claude|gpt|oss|3p|third[-_\s]*party/i.test(group.displayName)) return true
   return group.buckets.some(b => /3p|claude|gpt/i.test(b.id))
 }
 
@@ -459,6 +515,7 @@ function stripEffortLabel(displayName: string): string {
 }
 
 const DEFAULT_FAMILY_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-helium': 'Gemini Helium',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-carbon': 'Gemini 4 Carbon',
@@ -514,7 +571,7 @@ export function deriveAccountModels(
     rawModels.push(entry)
     byId.set(id, entry)
     if (disabled) {
-      const baseDisabled = id.replace(/-disabled$|_disabled$/i, '')
+      const baseDisabled = id.replace(/(?:[-_]paygo)?(?:[-_]disabled)$/i, '')
       if (baseDisabled.length > 0) disabledSet.add(baseDisabled)
     }
   }
@@ -605,9 +662,9 @@ export function deriveAccountModels(
 
   // If upstream granted Argon via a dedicated Pro group or Ultra tier without
   // listing split Argon entries in `models`, inject `gemini-4-argon` (matching
-  // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini 4 models.
-  const hasNewerGemini4 = models.some(m => /hydrogen|neon/i.test(m.id))
-  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini4)) {
+  // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini flagship models.
+  const hasNewerGemini = models.some(m => /hydrogen|neon|helium/i.test(m.id))
+  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini)) {
     models.unshift({ id: 'gemini-4-argon', name: 'Gemini 4 Argon' })
     effortsByModel['gemini-4-argon'] = ['low', 'medium', 'high']
     maxTokensByModel['gemini-4-argon'] = 1_048_576
@@ -645,6 +702,7 @@ function summarizeClaudeGptLabel(models: readonly CatalogModel[]): string {
 }
 
 function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boolean): string {
+  const hasHelium = models.some(m => m.id.toLowerCase().startsWith('gemini-helium'))
   const hasHydrogen = models.some(m => m.id.toLowerCase().startsWith('gemini-4-hydrogen'))
   const hasNeon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-neon'))
   const hasCarbon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-carbon'))
@@ -654,7 +712,11 @@ function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boo
   if (hasHydrogen) g4.push('Hydrogen')
   if (hasNeon) g4.push('Neon')
   if (hasCarbon) g4.push('Carbon')
-  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon))) g4.push('Argon')
+  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon && !hasHelium))) g4.push('Argon')
+  if (hasHelium) {
+    const base = `Gemini ${['Helium', ...g4].join(' / ')}`
+    return hasFlash38 ? `${base} / 3.8` : base
+  }
   if (g4.length > 0) {
     return hasFlash38 ? `Gemini 4 ${g4.join(' / ')} / 3.8` : `Gemini 4 ${g4.join(' / ')}`
   }
@@ -710,17 +772,19 @@ export function normalizeCloudCodeQuotaGroups(
   const out: QuotaGroup[] = []
 
   if (summaryGroups.length > 0) {
-    // 1. Standard Gemini pool (or shared Gemini + Argon pool on Ultra).
+    // 1. Standard Gemini pool (or shared Gemini + Argon pool on Ultra),
+    // preserving bucketless informational summaries on Workspace / Teams plans.
     const geminiSource = summaryGroups.filter(g => !isGroupArgon(g) && !isGroupThirdParty(g))
     const geminiBuckets = applyWeeklyExhaustionConstraint(
       geminiSource.flatMap(g => g.buckets),
       isFreeTier,
     )
-    if (geminiBuckets.length > 0) {
+    const geminiDescription = geminiSource.map(g => (g.description ?? '').trim()).find(d => d.length > 0) ?? ''
+    if (geminiBuckets.length > 0 || geminiDescription.length > 0) {
       out.push({
         kind: 'gemini',
         name: summarizeGeminiLabel(accountModels, argonSharedWithGemini),
-        description: geminiSource[0]?.description ?? '',
+        description: geminiDescription,
         buckets: geminiBuckets,
       })
     }
@@ -738,21 +802,30 @@ export function normalizeCloudCodeQuotaGroups(
       }
     }
 
-    // 3. Claude & GPT pool (omitted when the account has zero active 3P models).
+    // 3. Claude & GPT pool (drops phantom 3P buckets when the account has zero
+    // active 3P models, while keeping bucketless Workspace / Teams PAYG notices).
+    const thirdPartySource = summaryGroups.filter(g => !isGroupArgon(g) && isGroupThirdParty(g))
+    const thirdPartyDescription = thirdPartySource.map(g => (g.description ?? '').trim()).find(d => d.length > 0) ?? ''
     if (hasClaudeOrGpt || accountModels.length === 0) {
-      const thirdPartySource = summaryGroups.filter(g => !isGroupArgon(g) && isGroupThirdParty(g))
       const thirdPartyBuckets = applyWeeklyExhaustionConstraint(
         thirdPartySource.flatMap(g => g.buckets),
         isFreeTier,
       )
-      if (thirdPartyBuckets.length > 0) {
+      if (thirdPartyBuckets.length > 0 || thirdPartyDescription.length > 0) {
         out.push({
           kind: 'claude',
-          name: accountModels.length > 0 ? summarizeClaudeGptLabel(accountModels) : 'Claude / GPT',
-          description: thirdPartySource[0]?.description ?? '',
+          name: accountModels.length > 0 ? summarizeClaudeGptLabel(accountModels) : (thirdPartySource[0]?.displayName || 'Claude / GPT'),
+          description: thirdPartyDescription,
           buckets: thirdPartyBuckets,
         })
       }
+    } else if (thirdPartyDescription.length > 0 && thirdPartySource.every(g => g.buckets.length === 0)) {
+      out.push({
+        kind: 'claude',
+        name: thirdPartySource[0]?.displayName || 'Third-Party Models',
+        description: thirdPartyDescription,
+        buckets: [],
+      })
     }
 
     return { groups: out, argonSharedWithGemini }
@@ -949,6 +1022,8 @@ export function parseVerificationRequired(body: unknown): { message: string, ver
  */
 export async function readSubscriptionPlan(options: {
   layout: AccountLayout
+  binary?: string | undefined
+  version?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
@@ -960,11 +1035,12 @@ export async function readSubscriptionPlan(options: {
 
   const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  const renew = renewOnce(options, cred)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
     || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
   if (needsRefresh && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) accessToken = refreshed
   }
   if (accessToken.length === 0) return undefined
@@ -978,7 +1054,7 @@ export async function readSubscriptionPlan(options: {
     options.env,
   )
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) {
       accessToken = refreshed
       loadRes = await postWithFallback(
@@ -1013,6 +1089,8 @@ export async function readSubscriptionPlan(options: {
  */
 export async function inspectCloudCodeAccount(options: {
   layout: AccountLayout
+  binary?: string | undefined
+  version?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
@@ -1024,11 +1102,12 @@ export async function inspectCloudCodeAccount(options: {
 
   const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  const renew = renewOnce(options, cred)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
     || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
   if (needsRefresh && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) accessToken = refreshed
   }
   if (accessToken.length === 0) return undefined
@@ -1043,7 +1122,7 @@ export async function inspectCloudCodeAccount(options: {
   )
   // Retry once on 401 if a refresh token is available.
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) {
       accessToken = refreshed
       loadRes = await postWithFallback(

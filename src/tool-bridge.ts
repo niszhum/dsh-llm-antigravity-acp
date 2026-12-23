@@ -18,6 +18,7 @@ import type { EngineMode } from './config.ts'
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type McpPermissionDenial, type NativePermissionDenial } from './conversation.ts'
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME, type NativeSandboxMode } from './history.ts'
 import type { BridgeContent, BridgeTool } from './mcp-bridge.ts'
+import { NATIVE_MIRROR_TOOL_NAME } from './native-mirror.ts'
 import { digest } from './util.ts'
 
 /**
@@ -54,8 +55,9 @@ export function filterToolsForEngineMode(
   engineMode: EngineMode,
 ): ToolSchema[] {
   if (tools === undefined || tools.length === 0) return []
-  if (engineMode === 'bridge') return [...tools]
-  return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name))
+  const withoutMirror = tools.filter(tool => tool.name !== NATIVE_MIRROR_TOOL_NAME)
+  if (engineMode === 'bridge') return withoutMirror
+  return withoutMirror.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name))
 }
 
 /** Structured MCP and built-in tool metadata the agent reported for one tool call. */
@@ -203,6 +205,25 @@ const EXECUTE_BUILTIN_TOOLS = new Set([
   'manage_task',
   'send_command_input',
 ])
+
+/**
+ * @param call - structured report or native permission request, never a display title.
+ * @returns whether a fresh ACP session could repeat an action missing from DSH history.
+ */
+export function nativeReplayRisk(call: ReportedToolCall): boolean {
+  if (call.conflict) return true
+  if (call.serverName === MCP_SERVER_NAME) return false
+  // agy 1.6.1 labels lazy MCP discovery as native execution. This is only a
+  // replay check, never permission to run a tool or trust a display title.
+  if (call.name === 'call_mcp_tool' && call.kind === 'execute' && call.serverName === undefined && call.toolName === undefined) {
+    const input = call.rawInput
+    if (input !== null && typeof input === 'object' && 'ServerName' in input && 'ToolName' in input
+      && input.ServerName === MCP_SERVER_NAME && input.ToolName === 'tool_list') return false
+  }
+  if (call.kind === 'edit' || call.kind === 'delete' || call.kind === 'move' || call.kind === 'execute') return true
+  if (call.name !== undefined) return !READ_ONLY_BUILTIN_TOOLS.has(call.name)
+  return call.kind !== 'read' && call.kind !== 'search' && call.kind !== 'think'
+}
 
 /**
  * Whether a path names a Windows network, device, or NT-object location.
@@ -408,6 +429,7 @@ export function answerPermission(
     hasHandshake(tenantKey: string): boolean
     warn(message: string): void
     onNativeBuiltinRejected?(denial: NativePermissionDenial): void
+    onNativeActionAllowed?(toolCallId: string): void
     onMcpRejected?(denial: McpPermissionDenial): void
   },
 ): AcpPermissionOutcome {
@@ -447,7 +469,13 @@ export function answerPermission(
       || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_')
       || (request.toolCall?.title ?? reported?.title ?? '').startsWith('mcp_')
     if (!isProbe && !isMcp) {
-      return answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected)
+      const decision = answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected)
+      // A permission request may be the only report before the process fails.
+      if (decision.outcome === 'selected' && request.options.some(o => o.optionId === decision.optionId && o.kind === 'allow_once')) {
+        const action = { ...reported, ...request.toolCall }
+        if (nativeReplayRisk(action)) port.onNativeActionAllowed?.(toolCallId)
+      }
+      return decision
     }
   }
   if (reported === undefined) {

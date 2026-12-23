@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AntigravityRuntime } from '../lib/runtime.js'
+import { AntigravityRuntime, mapError } from '../lib/runtime.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { classifyAgentNotice } from '../lib/conversation.js'
 import {
@@ -41,6 +41,8 @@ function makeRuntime({
   envByHome = {},
   usageByHome = {},
   quotaSwitchThreshold = 5,
+  engineMode = 'native',
+  readImage = async () => ({ data: 'aW1n', mimeType: 'image/png' }),
   quotaTtlMs = 60_000,
 } = {}) {
   const infos = []
@@ -64,6 +66,7 @@ function makeRuntime({
     quotaTtlMs,
     quotaSource: 'cli',
     quotaSwitchThreshold,
+    engineMode,
   }
   const runtime = new AntigravityRuntime({
     config,
@@ -88,9 +91,9 @@ function makeRuntime({
     runCommand: async (argv, _timeoutMs, env) => {
       if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.28', stderr: '' }
       if (argv.includes('find-generic-password')) return { code: 1, stdout: '', stderr: 'not found' }
-      if (argv.includes('/usage')) {
+      if (argv.includes('/usage') || argv.includes('usage')) {
         const groups = typeof usageByHome === 'function'
-          ? usageByHome(env?.HOME)
+          ? await usageByHome(env?.HOME)
           : (env?.HOME !== undefined ? usageByHome[env.HOME] : undefined)
         if (groups !== undefined) {
           return { code: 0, stdout: JSON.stringify({ command: { data: { groups } } }), stderr: '' }
@@ -98,7 +101,7 @@ function makeRuntime({
       }
       return { code: 0, stdout: '{}', stderr: '' }
     },
-    readImage: async () => ({ data: 'aW1n', mimeType: 'image/png' }),
+    readImage,
     canReadImages: () => true,
     log: {
       info: message => { infos.push(message) },
@@ -233,6 +236,223 @@ test('classifyAgentNotice intercepts Individual quota reached notices across chu
   const unmarked = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h42m.'
   assert.deepEqual(classifyAgentNotice(unmarked, false), { kind: 'hold' })
   assert.equal(classifyAgentNotice(unmarked, true).code, 'QUOTA')
+})
+
+const capacity = 'You have exhausted your capacity on this model.'
+const licenseHint = 'If you believe this is an error, please confirm that there is a valid license associated with your account.'
+const exhausted = `${capacity} ${licenseHint}`
+
+test('capacity notices distinguish model quota from explicit auth failures and ordinary answers', () => {
+  for (const notice of [`⚠ ${exhausted}`, `⚠️ Error: ${capacity}`, exhausted, `⚠ ${capacity} Resets in 2h.`, `⚠ RESOURCE_EXHAUSTED (code 429): ${exhausted}`]) {
+    for (let i = 1; i < notice.length; i++) {
+      assert.equal(classifyAgentNotice(notice.slice(0, i)).kind, 'hold', `split at ${notice.slice(0, i)}`)
+    }
+    assert.equal(classifyAgentNotice(notice, true).code, 'QUOTA')
+  }
+  assert.equal(classifyAgentNotice(`\n⚠ ${exhausted}\n`).code, 'QUOTA')
+  assert.equal(mapError(new Error(exhausted)).code, 'QUOTA')
+  assert.equal(mapError(new Error('The server is at capacity')).code, 'RATE_LIMIT')
+  assert.equal(mapError(new Error('SUBSCRIPTION_REQUIRED')).code, 'AUTH')
+  assert.equal(mapError(new Error('invalid_grant: Token has been expired or revoked.')).code, 'AUTH')
+  for (const text of [`${exhausted} Here is what this means.`, `The warning is: ⚠ ${exhausted}`, '⚠ You have exhausted your capacity on this model of battery.', '⚠ Authentication required by your own app.']) {
+    assert.equal(classifyAgentNotice(text, true).kind, 'emit', text)
+  }
+})
+
+test('split capacity warning and expired login rotate through distinct accounts once with history, without leaking notices', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const c = account('c', { priority: 3 })
+  const { runtime, adapter, prompts } = makeRuntime({
+    accounts: [a, b, c],
+    envByHome: {
+      [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'previous answer' }, { chunks: [...`\n⚠ ${exhausted}\n`] }]) },
+      [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ chunks: ['⚠ Error: UNAUTH', 'ENTICATED (code 401): Authentication required.\n'] }]) },
+      [c.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'continued on c' }, { text: 'still c' }]) },
+    },
+  })
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'capacity-cascade' }
+  const previous = [sys, user('u1', 'first question')]
+  const first = await collect(adapter.stream({ ...req, messages: previous }))
+  const messages = [...previous, assistantFrom('a1', first), user('u2', 'next question')]
+  const result = await collect(adapter.stream({ ...req, messages }))
+  assert.equal(textOf(result), 'continued on c')
+  assert.equal(finishOf(result).reason.kind, 'stop')
+  assert.match(prompts(c)[0].text, /first question[\s\S]*previous answer[\s\S]*next question/)
+  assert.doesNotMatch(prompts(c)[0].text, /exhausted your capacity|UNAUTHENTICATED/)
+  assert.deepEqual(runtime.status().accounts.find(row => row.id === 'a').cooldowns.map(x => x.family), ['gemini'])
+  assert.notEqual(runtime.status().accounts.find(row => row.id === 'a').reloginRequired, true)
+  assert.deepEqual(runtime.status().accounts.find(row => row.id === 'b').cooldowns, [])
+  assert.equal(runtime.status().accounts.find(row => row.id === 'b').reloginRequired, true)
+  const third = await collect(adapter.stream({ ...req, messages: [...messages, assistantFrom('a2', result), user('u3', 'last question')] }))
+  assert.equal(textOf(third), 'still c')
+  assert.deepEqual([a, b, c].map(entry => prompts(entry).length), [2, 1, 2])
+})
+
+test('after XHigh reasoning and a read, a capacity warning triggers a fast retry without replaying the warning', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const { runtime, adapter, prompts } = makeRuntime({ accounts: [a, b], envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ thought: 'checking', builtin: { name: 'read_file', kind: 'read' }, chunks: ['\n⚠ ', exhausted.slice(0, 13), exhausted.slice(13)] }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'continued' }]) },
+  } })
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'capacity-read', messages: [sys, user('u1', 'check')] }
+  const chunks = []
+  await assert.rejects(async () => {
+    for await (const chunk of adapter.stream(req)) chunks.push(chunk)
+  }, error => error.code === 'RATE_LIMIT' && error.failure.providerRetryAfterMs === 100)
+  assert.equal(textOf(chunks), '')
+  assert.equal(runtime.status().accounts.find(row => row.id === 'a').cooldowns[0].family, 'gemini')
+  assert.equal(textOf(await collect(adapter.stream(req))), 'continued')
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 1])
+})
+
+test('after a native command the account rotates for the next user message, without replaying the command automatically', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const { runtime, adapter, prompts } = makeRuntime({ accounts: [a, b], envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ thought: 'working', builtin: { name: 'run_command', kind: 'execute' }, chunks: [`\n⚠ ${exhausted}\n`] }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'checked' }]) },
+  } })
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'capacity-action', messages: [sys, user('u1', 'perform action once')] }
+  await assert.rejects(collect(adapter.stream(req)), error => {
+    assert.equal(adapter.providerRetryPolicy().retryableCodes.includes(error.code), false)
+    assert.match(error.message, /未自动重放/)
+    return true
+  })
+  assert.equal(runtime.status().accounts.find(row => row.id === 'a').cooldowns[0].family, 'gemini')
+  assert.equal(prompts(b).length, 0)
+  const next = await collect(adapter.stream({ ...req, messages: [...req.messages, user('u2', 'check state only')] }))
+  assert.equal(textOf(next), 'checked')
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 1])
+})
+
+test('a confirmed native mirror result lets the backup continue without replaying the command', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const { runtime, adapter, prompts } = makeRuntime({ accounts: [a, b], envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ builtin: { name: 'run_command', kind: 'execute' }, chunks: [`⚠ ${exhausted}\n`] }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'continued from receipt' }]) },
+  } })
+  const tools = [{ name: 'agy_native', description: 'Native mirror', parameters: { type: 'object', properties: {} } }]
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'capacity-mirror', tools, messages: [sys, user('u1', 'run once')] }
+  const first = await collect(adapter.stream(req))
+  assert.equal(finishOf(first).reason.kind, 'tool-calls')
+  const reply = assistantFrom('a1', first)
+  const call = reply.content.find(block => block.type === 'tool-call')
+  assert.equal(call.name, 'agy_native')
+  const output = await runtime.executeNativeMirrorTool(call.id, JSON.parse(call.arguments), undefined, req.sessionId)
+  assert.equal(output.status, 'completed')
+  const receipt = { id: 't1', role: 'tool', toolCallId: call.id, source: { kind: 'tool', callId: call.id }, content: [{ type: 'text', text: JSON.stringify(output) }] }
+  const result = await collect(adapter.stream({ ...req, messages: [...req.messages, reply, receipt] }))
+  assert.equal(textOf(result), 'continued from receipt')
+  assert.equal(result.some(chunk => chunk.type === 'tool-call-delta'), false)
+  assert.ok(prompts(b)[0].text.includes(`<native_tool id="${call.id}" name="run_command">`))
+  assert.ok(prompts(b)[0].text.includes(`<native_tool_result id="${call.id}">\n${JSON.stringify(output)}\n</native_tool_result>`))
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 1])
+})
+
+test('expired credentials during reasoning rotate to a healthy account; when all expire there is no retry loop', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const { adapter, runtime, prompts } = makeRuntime({ accounts: [a, b], envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ thought: 'checking', text: '⚠ UNAUTHENTICATED (code 401): Authentication required.' }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: '⚠ invalid_grant: credentials expired' }]) },
+  } })
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'auth-only', messages: [sys, user('u1', 'check')] }
+  await assert.rejects(collect(adapter.stream(req)), error => error.code === 'RATE_LIMIT' && error.failure.providerRetryAfterMs === 100)
+  await assert.rejects(collect(adapter.stream(req)), { code: 'AUTH' })
+  await assert.rejects(collect(adapter.stream(req)), { code: 'AUTH' })
+  assert.ok(runtime.status().accounts.every(row => row.reloginRequired && !row.cooldowns.length))
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 1])
+})
+
+test('a completed DSH tool result is passed to the replacement account without emitting another tool call', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const { adapter, prompts } = makeRuntime({ accounts: [a, b], engineMode: 'bridge', envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ tool: { name: 'save_note' }, text: '', afterTool: { chunks: [exhausted] } }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: 'receipt received' }]) },
+  } })
+  const tools = [{ name: 'save_note', description: 'Save a note', parameters: { type: 'object', properties: {} } }]
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'capacity-tool', tools, messages: [sys, user('u1', 'save one note')] }
+  const first = await collect(adapter.stream(req))
+  assert.equal(finishOf(first).reason.kind, 'tool-calls')
+  const reply = assistantFrom('a1', first)
+  const callId = reply.content.find(block => block.type === 'tool-call').id
+  const result = { id: 't1', role: 'tool', toolCallId: callId, source: { kind: 'tool', callId }, content: [{ type: 'text', text: 'receipt-5631' }] }
+  const next = await collect(adapter.stream({ ...req, messages: [...req.messages, reply, result] }))
+  assert.equal(textOf(next), 'receipt received')
+  assert.equal(next.some(chunk => chunk.type === 'tool-call-delta'), false)
+  assert.match(prompts(b)[0].text, /save_note[\s\S]*receipt-5631/)
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 1])
+})
+
+test('cancelling while preparing the replacement prompt sends nothing to the backup account', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const controller = new AbortController()
+  let reads = 0
+  const { adapter, prompts } = makeRuntime({
+    accounts: [a, b],
+    envByHome: { [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: `⚠ ${exhausted}` }]) } },
+    readImage: async () => {
+      if (++reads === 2) controller.abort()
+      return { data: 'aW1n', mimeType: 'image/png' }
+    },
+  })
+  const message = user('u1', 'check image')
+  message.content.push({ type: 'image', attachment: { attachmentId: 'img', width: 10, height: 10, bytes: 3, mediaType: 'image/png' } })
+  const result = await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'cancel-switch', signal: controller.signal, messages: [sys, message] }))
+  assert.equal(finishOf(result).reason.kind, 'aborted')
+  assert.deepEqual([a, b].map(entry => prompts(entry).length), [1, 0])
+})
+
+test('an older quota response cannot undo a prompt authentication failure; a fresh check can', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  let release, started
+  const pending = new Promise(resolve => { release = resolve })
+  const reading = new Promise(resolve => { started = resolve })
+  const { runtime, adapter } = makeRuntime({
+    accounts: [a, b],
+    envByHome: { [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ text: '⚠ UNAUTHENTICATED (code 401): expired' }]) } },
+    usageByHome: async home => {
+      if (home !== a.homeDir) return undefined
+      started()
+      await pending
+      return geminiUsageGroups({ weekly: 0.9, fiveHour: 0.8, weeklyReset: '', fiveHourReset: '' })
+    },
+  })
+  const old = runtime.quotaFor('a', true)
+  await reading
+  try {
+    await collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'auth-race', messages: [sys, user('u1', 'check')] }))
+    assert.equal(runtime.status().lastAccount, 'b')
+  } finally { release() }
+  await old
+  assert.equal(runtime.status().accounts.find(row => row.id === 'a').reloginRequired, true)
+  await runtime.quotaFor('a', true)
+  assert.notEqual(runtime.status().accounts.find(row => row.id === 'a').reloginRequired, true)
+})
+
+test('when all eligible accounts are exhausted rotation stops with the nearest reset and skips disabled accounts', async () => {
+  const a = account('a', { priority: 1 })
+  const b = account('b', { priority: 2 })
+  const c = account('c', { enabled: false })
+  const { adapter, prompts } = makeRuntime({ accounts: [a, b, c], envByHome: {
+    [a.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ chunks: [`⚠ ${capacity} Resets in 45m.\n`] }]) },
+    [b.homeDir]: { FAKE_AGY_PLAN: JSON.stringify([{ chunks: [`⚠ ${capacity} Resets in 20m.\n`] }]) },
+  } })
+  const req = { provider: 'antigravity', model: 'gemini-4-neon', sessionId: 'capacity-full', messages: [sys, user('u1', 'check')] }
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(collect(adapter.stream(req)), error => {
+      assert.match(error.message, /a parked .*b parked .*c disabled/)
+      assert.ok(Math.abs(error.failure.providerRetryAfterMs - 20 * 60_000) < 10_000)
+      return true
+    })
+  }
+  assert.deepEqual([a, b, c].map(entry => prompts(entry).length), [1, 1, 0])
 })
 
 test('5-hour 0% with weekly 61% parks the sticky P1 account until 5h reset and rotates the next step to P2', async () => {

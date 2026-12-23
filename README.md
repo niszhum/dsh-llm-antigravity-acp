@@ -2,27 +2,35 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 一级模型供应商接入的插件。模型出现在输入框右下角的模型选择器里，与 DeepSeek 等直连 provider 同级使用；工具、权限、压缩与子代理由 DSH 负责，模型推理经官方 `agy acp` 的 ACP v1 通道完成。
 
-本仓库是 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 中 `dsh-llm-antigravity-acp` 的个人维护版本，已合入上游 **0.4.2**（`3b558ac`），并保留面向 Windows 与 DSH 0.3.x 的本地修复。上游 MIT 许可与版权声明见 [LICENSE](./LICENSE)。
+本仓库是 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 中 `dsh-llm-antigravity-acp` 的个人维护版本，已合入上游 **0.4.10**（`5914395`，2026-12-22），并保留面向 Windows 与 DSH 0.3.x 的本地修复。上游 MIT 许可与原始版权声明见 [LICENSE](./LICENSE)。
 
 ## 相对上游的本地改动
 
-- **Windows 凭据读取**：`src/credential.ts` 新增 `readWindowsCredentialRaw()`，通过 PowerShell `CredRead` 读取凭据管理器 `gemini:antigravity` 条目，自动识别 UTF-8 与 UTF-16LE blob。`win32` 且 `system: true` 的账号优先读取凭据管理器，失败后回落 token 文件；沙箱账号（`system: false`）不读取整机共用的条目，避免串号。
-- **上下文窗口截断判据**：`src/runtime.ts` 的 `cappedConfiguredContextWindow()` 仅在预检确认二进制 **`locked`** 时把显式窗口截到 256,000；预检结果为 `unknown`（缺少解锁脚本或脚本执行失败）或 `unlocked` 时保留显式 `contextWindow` 设置。
-- **图片请求目标兼容**：`src/adapter.ts` 覆盖 `imageRequestTarget`，缺宽高或字节数时回落到 2048 / 5 MiB，只输出 `maxImageBytes` / `imageTargetBytes`。
-- **系统提示适配**：`src/history.ts` 在 `bridgeSystemPrompt` 中保留针对 `agy 1.5.26+` 的 `call_mcp_tool` 禁令与 `isTruncatedImage` 容器完整性检查。
+- **图片请求目标兼容**：`src/adapter.ts` 覆盖 `imageRequestTarget`，旧附件记录缺宽高或字节数时回落到 2048 / 5 MiB，只输出 `maxImageBytes` / `imageTargetBytes`。
+- **截断图片防护**：`src/history.ts` 的 `isTruncatedImage` 只拦截能证明不完整的 PNG / JPEG / GIF / WebP 容器；`src/index.ts` 的 `readImage` 用 `positiveInteger` 兜底宽高并跳过截断附件。
 - **工具元数据**：`src/mcp-bridge.ts` 保留 `BridgeTool._meta`，支撑 `antigravity/alwaysLoad`。
+- **急切工具声明**：`src/runtime.ts` 在 `loadSession` 与正式会话 `newSession` 的 `_meta.antigravity` 中带 `forceAllToolsEager: true`，并在 `listTools` 为每个工具加 `_meta: { 'antigravity/alwaysLoad': true }`；`src/history.ts` 的 `bridgeSystemPrompt` 相应说明 DSH 工具位于 `dsh_dsh` MCP 服务器，不应调用裸 `call_mcp_tool`。
 - **路径防护**：`src/tool-bridge.ts` 保留 `isRemoteOrDevicePath`，防止 Windows UNC / 设备路径在 `realpathSync` 阶段触发 SMB 认证。
-- **入口兜底**：`src/index.ts` 保留 `positiveInteger` 宽高兜底与 `isTruncatedImage` 拦截。
-- **会话内联图片与工具元数据**：`src/runtime.ts` 保留 `_meta.antigravity.forceAllToolsEager: true`、`deliverResults` 的同会话 `cancel` + `session/prompt` 内联图片投递与 `buildToolResultPromptBlocks`、`listTools` 的每工具 `_meta: { 'antigravity/alwaysLoad': true }`。
+- **会话内联图片投递**：`src/runtime.ts` 的 `deliverResults` 在工具结果带真实图片时，于同一 `sessionId` 上 `session/cancel` 后通过 `session/prompt` 发送 `buildToolResultPromptBlocks` 构造的 `<tool_result>` 文本与紧随其后的图片块，避免 `agy` 的 `offloadMedia` 把大图卸载成路径文本；`turn.finished` 续接分支同样使用该 blocks 并记入 `conv.reanswer.blocks`。
 - **兼容范围**：`package.json` 的 `engines.dsh` 为 `>=0.2.0-rc.1 <0.4.0-0`（覆盖 DSH 0.2.x 与 0.3.x）。
-- **测试**：包含本地新增的 `tests/credential.test.mjs`、`tests/tool-guard.test.mjs` 与扩展后的 `tests/runtime.test.mjs`。
+- **测试**：包含本地新增的 `tests/tool-guard.test.mjs`（截断图片、Windows 路径防护与 `native workspace-write` 拒绝用例）。
 
-已合入的上游 0.4.2 变更（`e322425` 之后）：
+随上游 0.4.10 已由上游原生实现取代、不再单独维护的旧本地改动：
 
-- `5f6fef4`：DSH 0.3 模型菜单只暴露共享 `conversation.input.model.options` slot 时，回落到该 slot 注册参数选择，修复上下文选项丢失。
-- `71f34ca`：浏览器半侧跟随配置的 provider id（`status()` 上报 `provider`，不再硬编码 `antigravity`）。
-- `5844511`：等待宿主身份就绪后再激活 composer 控件，重试失败的 status 读取。
-- `d6fc474`：声明支持 DSH 0.3.x，`FALLBACK_PLUGIN_VERSION` 升至 `0.4.2`。
+- **Windows 凭据读取**：上游 0.4.7 起对本机账号通过 `agy login --status` 读取身份、`agy usage --json` 读取额度，凭据留在官方 CLI；旧的 `readWindowsCredentialRaw`（PowerShell `CredRead`）与 `tests/credential.test.mjs` 已移除。
+- **Cloud Code OAuth 客户端外置**：上游 0.4.3 起发行包不再内置 OAuth 客户端密钥，凭据过期时经已登录账号的官方 CLI 刷新；不再需要 `DSH_ANTIGRAVITY_OAUTH_CLIENTS`。
+- **上下文窗口截断判据**：上游 0.4.10 的 `ContextProbe` 对 `agy ≥ 1.5.32` 使用官方 ACP 压缩（`AGY_CLI_AUTO_COMPACT_OVERRIDE`，默认 512,000，上限 786,432），旧的 `cappedConfiguredContextWindow` 判据已被取代。
+
+已合入的上游 0.4.3–0.4.10 主要变更：
+
+- `0.4.10`（`0665e46`）：修复 `agy` 把 `⚠ INVALID_ARGUMENT (code 400)` 当作正常回答显示的问题；仅在成功加载新工具组、尚无正文且没有操作重放风险时，在原生命令安全的前提下重建一次会话并沿用工具结果。
+- `0.4.9`（`a82fdc1`）：修复 `agy` 将模型额度耗尽与登录过期提示作为普通回复发出时不切号的问题；换号时保留已有的 DSH 工具结果。
+- `0.4.8`（`b2654fd`）：新增 Google 企业版 / 团队版套餐识别与徽标，修正 `Gemini Teams Premium` 误标，适配企业套餐配额展示。
+- `0.4.7`（`378b397`）：修复 Windows 本机额度误报未登录与 Android/Termux 新建会话失败，兼容 `agy` 统一登录。
+- `0.4.6`（`eb728c7`）：原生模式插话（steering）、原生工具分步显示（`agy_native` 镜像）与后台等待检查点。
+- `0.4.5`（`441c2ea`）：解析实际生效的 ACP 上下文窗口，新增 Gemini Helium。
+- `0.4.4`（`038e3c4`）：宿主入口只在 `inject` 命名导出声明 `llm`、`subprocess`。
+- `0.4.3`（`6e4bcea`）：发行包移除第三方 OAuth 客户端密钥，Cloud Code 过期凭据改由官方 CLI 刷新。
 
 ## 工作方式
 
@@ -39,18 +47,19 @@ flowchart LR
 
 | 能力 | 说明 |
 | --- | --- |
-| 模型 | Gemini 4（Hydrogen / Neon / Carbon / Argon）、Gemini 3.8 Flash、Claude 5.5（Opus / Sonnet）；模型目录对齐 ACP `session/new`，可用供应商级或账号级 `visibleModels` 裁剪 |
-| 上下文 | 按模型声明窗口（解锁后 1,048,576；未解锁按 256,000）；显式设置仅在预检确认为 `locked` 时截断（本地修复）；DSH 默认在窗口 80% 触发压缩 |
+| 模型 | Gemini 4（Hydrogen / Neon / Carbon / Argon）、Gemini Helium、Claude 5.5（Opus / Sonnet）等；模型目录对齐 ACP `session/new`，可用供应商级或账号级 `visibleModels` 裁剪 |
+| 上下文 | `agy ≥ 1.5.32` 走官方 ACP 压缩阈值（默认 512,000，上限 786,432）；旧版 CLI 在验证解锁后最多声明 1,048,576，未验证时 256,000；按模型与账号只收窄不放大；DSH 默认在窗口 80% 触发压缩 |
 | 思考强度 | 按模型能力声明 `Low` / `Medium` / `High` / `XHigh` / `Max`，映射为 ACP `thought_level`；同会话切换不重建 |
-| 思考流与用量 | `agent_thought_chunk` → reasoning 块；通过 `node:sqlite` 只读读取 `$home/agy/conversations/<sessionId>.db`，逐步上报真实 `TokenUsage`，点亮 DSH 多步用量面板与 `ContextMeter`；缺少会话库时回退轮末归一化用量 |
+| 思考流与用量 | `agent_thought_chunk` → reasoning 块；通过 `node:sqlite` 只读读取 `$home/agy/conversations/<sessionId>.db` 的 `gen_metadata`（旧版 `steps`）账单，逐步上报真实 `TokenUsage`，点亮 DSH 多步用量面板与 `ContextMeter` |
 | 子代理 | 每个 `(sessionId, purpose)` 一个 ACP 会话；`spawn` / `fork` / `team` / `workflow`、标题生成与压缩摘要互不阻塞 |
+| 原生模式插话与工具步骤 | 任务进行中可经 DSH「插话」补充文字或图片，不主动取消在途内置工具；`mirrorNativeSteps` 默认开启，`agy_native` 镜像显示内置工具步骤（仅记录，不重复执行） |
 | 长输出 | `max_tokens` 停止时在同会话自动续写（默认 3 次） |
-| 图片 | DSH 附件以 ACP 图片块发送；工具返回的图片以 MCP 图片内容回填（含本地同会话内联修复） |
+| 图片 | DSH 附件以 ACP 图片块发送；工具返回的图片以 MCP 图片内容回填，含本地同会话内联修复 |
 | 工具输出上限 | `agy` 对单个 MCP 结果有 10,240 字节上限；插件将结果收敛到 9,600 UTF-8 字节：`read` 保留头部完整行并附下一页提示，其他工具保留头尾 |
-| 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER`，交给 `dsh-llm-retry` 退避重试 |
-| 额度 | 输入框旁药丸显示当前模型组每周剩余比例；5 小时窗口归零或出现低余量瓶颈时切换为瓶颈提示。`quotaSource: cli`（默认，调用 `agy -p /usage`）或 `cloudcode`（直连 Cloud Code PA 接口，需要自行提供 OAuth 客户端，见下文） |
+| 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER` / `INVALID_REQUEST` 等，交给 `dsh-llm-retry` 按策略退避重试 |
+| 额度 | 输入框旁药丸显示当前模型组每周剩余比例；5 小时窗口归零或出现低余量瓶颈时切换为瓶颈提示。`quotaSource: cli`（默认，`agy ≥ 1.5.22` 用 `agy usage --json`，旧版 `-p /usage`）或 `cloudcode`（直连 Cloud Code PA，过期凭据经官方 CLI 刷新） |
 | 降级线路判定与自动重答 | 基于 `gen_metadata` 账单检查五类信号（128K 截断、缓存断崖、解码过快、2048 块缓存、High 及以上零思考）；`degradeAction` 取 `truncation`（默认，只对 128K 截断拒收重答）、`observe`、`legacy` |
-| 设置页 | 工具执行方、提示词混淆（仅 DSH 执行时显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号等统一为行式控件，选中即生效 |
+| 设置页 | 工具执行方、提示词混淆（仅 DSH 执行时显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号、原生工具分步显示等统一为行式控件，选中即生效 |
 
 ## 工具执行方
 
@@ -66,16 +75,16 @@ flowchart LR
 
 ## 多账号与凭据
 
-- `accounts` 列表是账号的唯一来源；带 `system: true` 的条目是「本机」账号，直接复用本机现有登录；其余账号各有独立 `$HOME` 沙箱（macOS 使用空密码独立钥匙串，Linux 断开 D-Bus 会话总线，Windows 只读取自己目录下的 `antigravity-oauth-token`）。
-- **Windows 说明**：凭据管理器整机共用一份，本机账号的登录态存储在 `gemini:antigravity` 条目中，插件仅对 `system: true` 账号以只读 `CredRead` 读取（本地修复）；沙箱账号不读取该条目，避免串号。
+- `accounts` 列表是账号的唯一来源；带 `system: true` 的条目是「本机」账号，直接复用本机现有登录；其余账号各有独立 `$HOME` 沙箱（macOS 使用空密码独立钥匙串，Linux 断开 D-Bus 会话总线，Windows 强制使用各自目录下的凭据文件）。
+- **Windows 说明**：0.4.7 起本机账号的身份与额度由官方 CLI 回答（`agy login --status` 要求 agy ≥ 1.5.28，`agy usage --json` 要求 agy ≥ 1.5.22），插件不再自行读取 Windows 凭据管理器；沙箱账号不共享整机条目，避免串号。
 - 调度：额度感知双窗口轮询 + 会话粘性；`quotaSwitchThreshold` 默认 `5`（0–50），任一活跃窗口剩余不高于该值且池内有更充裕账号时提前轮换切号。
 - 额度归属：药丸按当前选中模型走调度器同一规则解析服务账号，只读取该账号自己的窗口；账号未开通该模型时显示「未开通」。
 
 ## 环境要求
 
-- DeepSeek Harness：`0.2.x`（从 `0.2.0-rc.1` 起）与 `0.3.x`（已在 `0.3.0-rc.3` 上验证）；`engines.dsh`: `>=0.2.0-rc.1 <0.4.0-0`
+- DeepSeek Harness：`0.3.x`（已在 `0.3.0-rc.3` 上验证）；`engines.dsh`: `>=0.2.0-rc.1 <0.4.0-0`
 - Node.js ≥ 22.19
-- 本机已安装官方 `agy` CLI（≥ 1.5.0）并完成过一次登录
+- 本机已安装官方 `agy` CLI（`>= 1.5.0`）并完成过一次登录；本仓库在 `agy 1.6.3` 上验证。Windows 本机账号的身份与额度查询建议使用 `agy ≥ 1.5.28`
 
 ## 安装
 
@@ -103,25 +112,26 @@ dsh plugin --profile desktop add "file:D:/path/to/dsh-llm-antigravity-acp"
 | `command` | 空 | `agy` 绝对路径；空则在平台默认位置与 `PATH` 中查找 |
 | `home` | 空 | 隔离目录；空则为 `$DSH_HOME/cache/antigravity-acp`，账号池亦建在其下 |
 | `accounts` | `[]` | 账号列表；本机账号为 `system: true` 条目，其余字段：`id`、`displayName`、`home`、`enabled`、`env`、`visibleModels`、`contextWindow`、`priority`、`weight` |
-| `contextWindow` | `0` | 全局窗口：`0` 按模型选择（解锁后 1,048,576，否则 256,000）；显式值按所设执行（本地修复：仅 `locked` 截断）；账号级在此基础上收窄 |
+| `contextWindow` | `0` | 全局窗口：`0` 为自动；`agy ≥ 1.5.32` 走官方 ACP 压缩阈值（默认 512,000，上限 786,432）；旧版 CLI 见上文 |
+| `defaultEffort` | `high` | 请求未带档位时的配置兜底 |
+| `mirrorNativeSteps` | `true` | 原生模式显示独立工具步骤及后台等待检查点，下一回合生效 |
 | `engineMode` | `native` | 工具执行方：`native`（Antigravity 执行）或 `bridge`（DSH 执行，可即时修改） |
 | `promptCloak` | `true` | 提示词混淆，仅 `engineMode: bridge` 下生效并默认开启；`native` 下强制关闭（可即时修改） |
-| `quotaSource` | `cli` | 额度查询：`cli` 调用 `agy -p /usage --output-format json`；`cloudcode` 直连 Cloud Code PA，需配置 `DSH_ANTIGRAVITY_OAUTH_CLIENTS`（可即时修改） |
+| `quotaSource` | `cli` | 额度查询：`cli` 由本机 `agy` 查询（`usage --json`）；`cloudcode` 直连 Cloud Code PA 接口（可即时修改） |
 | `quotaSwitchThreshold` | `5` | 额度切号阈值（`0..50` 整数百分比，可即时修改） |
 | `degradeAction` | `truncation` | 降智处理：`truncation` / `observe` / `legacy`（可即时修改） |
-| `autoPatch` | `true` | 启动前用本机 `agy-patch.py` 检查上下文解锁，确认 `locked` 且允许时就地应用；无法判定时不改二进制，也不缩小已显式设置的窗口 |
+| `fastDecodeWallTps` | `{ hydrogen: 330, neon: 175, carbon: 130, argon: 120 }` | 「解码过快」信号的各模型族速度上限（tok/s），`0` 关闭该族信号 |
+| `autoPatch` | `true` | 仅旧版 CLI 使用：启动前用本机 `agy-patch.py` 检查上下文解锁；`agy 1.5.32` 起跳过脚本 |
 | `patchScript` | 空 | 解锁脚本；空则 `~/.gemini/antigravity/tools/agy-patch.py` |
 | `maxLiveSessions` | `16` | 同时保留的 ACP 会话上限 |
 | `idleSessionTtlMs` | `1800000` | 空闲会话回收时间 |
+| `parkSettleMs` | `250` | 并行工具调用归并窗口 |
+| `coldSwitchSettleMs` | `80` | 新建冷会话首次切换模型/档位后发送首条 `session/prompt` 前的稳定等待毫秒数 |
 | `relayAfterMs` | `85000` | 长耗时工具返回“仍在运行”中继提示前的等待时间（毫秒） |
 | `longDecodeContinuations` | `3` | 自动续写次数（仅在设置页「超长续写」修改） |
 | `warmup` | `true` | 加载时启动进程并读取模型目录 |
 
 启动时会把旧配置自动迁移到当前结构（`families` → 账号级 `visibleModels`，`systemProfile` / `useSystemAccount` → `accounts` 中 `system: true` 的条目），迁移结果在同一次写入中落盘。
-
-### `cloudcode` 额度查询的 OAuth 客户端
-
-公开仓库不内置 Google OAuth 客户端凭据。`quotaSource: cloudcode` 需要由使用者在进程环境（或账号级 `env`）中通过 `DSH_ANTIGRAVITY_OAUTH_CLIENTS` 提供自己的 OAuth 客户端，取值为 JSON 数组，元素形如 `{ "id": "<client-id>", "secret": "<client-secret>" }`，整体为 `[{"id":"<client-id>","secret":"<client-secret>"}]`。未配置时，默认的 `cli` 额度查询不受影响，`cloudcode` 下的过期 token 刷新不可用。
 
 ## 构建与测试
 
@@ -129,8 +139,8 @@ dsh plugin --profile desktop add "file:D:/path/to/dsh-llm-antigravity-acp"
 
 - `src/*.ts` 由 TypeScript 编译到 `lib/`；`lib/client.js` 由 `src/model-selection.js` + `src/client.js` 按 `scripts/build.mjs` 的 compose 规则合并生成（带逐字节门禁）。
 - `scripts/build.mjs` 会从 `DSH_CHECKOUT`、上级目录或 profile 中的 `link:` 依赖推断 DeepSeek Harness 源码 checkout，从中取 `typescript` 与 peer 类型定义。
-- 运行测试：`npm test`（使用 `tests/fake-agy.mjs` 模拟 `agy acp` 与 MCP 客户端，覆盖流式思考与正文、用量、工具挂起与回填、并行工具、会话复用、子代理并发、多账号调度、额度轮询、降级重答等）。
-- 已知环境差异：在 Windows 且使用较旧的 0.2.x 源码 checkout 时，`tests/accounts.test.mjs`、`tests/native-engine.test.mjs` 的部分 POSIX 路径 / 符号链接断言与依赖新版 `LlmError.fromFailure` 的降级用例不会全部通过；在 macOS 或更新到匹配的 0.3.x checkout 后运行可避免。
+- 运行测试：`npm test`（使用 `tests/fake-agy.mjs` 模拟 `agy acp` 与 MCP 客户端，覆盖流式思考与正文、用量、工具挂起与回填、并行工具、会话复用、子代理并发、多账号调度、额度轮询、降级重答、原生插话等）。
+- 已知环境差异：在 Windows 且使用较旧的 0.2.x 源码 checkout 时，`tests/runtime.test.mjs` 等套件中依赖新版 `LlmError.fromFailure` 的用例会报 `LlmError.fromFailure is not a function`；只读注入运行版的 `fromFailure` 后本地 runtime 套件 76/76 通过。
 
 ## 目录结构
 
@@ -148,6 +158,6 @@ dsh-llm-antigravity-acp/
 
 ## 上游来源与许可
 
-- 上游：<https://github.com/lili-luo/dsh-plugin-bundle>（子目录 `dsh-llm-antigravity-acp`）；最近合入基准 `3b558ac`（0.4.2，2026-12-17）。核对上游是否有新提交：`git ls-remote https://github.com/lili-luo/dsh-plugin-bundle.git refs/heads/main`。
+- 上游：<https://github.com/lili-luo/dsh-plugin-bundle>（子目录 `dsh-llm-antigravity-acp`）；最近合入基准 `5914395`（0.4.10，2026-12-22）。核对上游是否有新提交：`git ls-remote https://github.com/lili-luo/dsh-plugin-bundle.git refs/heads/main`。
 - 本仓库：<https://github.com/niszhum/dsh-llm-antigravity-acp>，按上述本地改动清单独立维护；合入上游新版本时请逐项核对本地修复是否仍然保留。
 - 许可：MIT，原始版权 (c) 2026 lili-luo，修改部分 (c) 2026 niszhum，详见 [LICENSE](./LICENSE)。

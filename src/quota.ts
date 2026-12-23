@@ -7,8 +7,7 @@
  * first) so subscription tiers (`ULTRA` / `PRO` / `FREE`), Pro's independent
  * Argon weekly bucket, and regional/student model differences (`Claude 4.6` vs
  * `Claude 5.5`, `gemini-4-argon-disabled`) are reported verbatim. Falls back to
- * `agy -p /usage --output-format json` when no OAuth token is stored locally
- * (for example against a scripted fake CLI in unit tests).
+ * the official quota command when direct credentials are unavailable.
  * @module dsh-llm-antigravity-acp/quota
  */
 
@@ -22,7 +21,7 @@ import {
 } from './cloudcode.ts'
 import type { Effort, QuotaSource } from './config.ts'
 import { readStoredCredentialRaw } from './credential.ts'
-import { syncOAuthToken, type CommandRunner } from './preflight.ts'
+import { readVersion, syncOAuthToken, usageCommand, type CommandRunner } from './preflight.ts'
 
 /** One quota window. */
 export interface QuotaBucket {
@@ -159,7 +158,7 @@ export interface QuotaSnapshot {
   updatedAt: string
   groups: QuotaGroup[]
   error?: string
-  /** Stored OAuth credential was not found for this account in its keychain or token file. */
+  /** The CLI reported no login, or a legacy print-mode preflight found no credential. */
   notSignedIn?: boolean
   /** Google asks the owner to verify this account (Cloud Code 403 `VALIDATION_REQUIRED`). */
   verificationRequired?: boolean
@@ -246,7 +245,7 @@ export function parseUsage(stdout: string): QuotaGroup[] {
     const lower = name.toLowerCase()
     const kind: QuotaGroup['kind'] = lower.includes('argon')
       ? 'argon'
-      : (lower.includes('claude') || lower.includes('gpt') || lower.includes('3p') ? 'claude' : 'gemini')
+      : (/claude|gpt|oss|3p|third[-_\s]*party/.test(lower) ? 'claude' : 'gemini')
     return {
       kind,
       name,
@@ -302,7 +301,26 @@ export function quotaFamilyFor(model: string): QuotaFamily {
 
 /** Kind of one group, deriving it from the name when upstream omitted it. */
 export function groupKindOf(group: QuotaGroup): QuotaFamily {
-  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|3p/i.test(group.name) ? 'claude' : 'gemini'))
+  return group.kind ?? (/argon/i.test(group.name) ? 'argon' : (/claude|gpt|oss|3p|third[-_\s]*party/i.test(group.name) ? 'claude' : 'gemini'))
+}
+
+function modelExplicitlyDenied(snapshot: QuotaSnapshot, model: string): boolean {
+  const lower = model.toLowerCase()
+  if ((snapshot.disabledModels ?? []).some((entry) => {
+    const e = entry.toLowerCase()
+    return e === lower || lower.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lower))
+  })) {
+    return true
+  }
+  const entitled = snapshot.availableModels
+  if (Array.isArray(entitled) && entitled.length > 0) {
+    const listed = entitled.some((entry) => {
+      const e = entry.id.toLowerCase()
+      return e === lower || lower.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lower))
+    })
+    if (!listed) return true
+  }
+  return false
 }
 
 /**
@@ -338,6 +356,10 @@ export function resolveModelQuota(snapshot: QuotaSnapshot, model: string): Model
   const groups = Array.isArray(snapshot.groups) ? snapshot.groups : []
   const family = quotaFamilyFor(model)
   const pick = (kind: QuotaFamily): QuotaGroup | undefined => groups.find(group => groupKindOf(group) === kind)
+
+  if (modelExplicitlyDenied(snapshot, model)) {
+    return { model, family, entitled: false, reason: 'model-not-entitled' }
+  }
 
   if (family === 'argon') {
     const argon = pick('argon')
@@ -380,6 +402,7 @@ export class QuotaReader {
    * @param ttlMs - cache lifetime.
    * @param transport - optional Cloud Code HTTP transport override for tests.
    * @param source - returns the active quota query source (`cli` or `cloudcode`).
+   * @param version - shared preflight result for the current binary.
    */
   constructor(
     private readonly binary: () => string | undefined,
@@ -387,6 +410,7 @@ export class QuotaReader {
     private readonly ttlMs: number,
     private readonly transport?: CloudCodeTransport,
     private readonly source: () => QuotaSource = () => 'cli',
+    private readonly version: () => string | undefined = () => undefined,
   ) {}
 
   /**
@@ -438,6 +462,11 @@ export class QuotaReader {
     return this.readFor(SYSTEM_ACCOUNT_ID, {}, force)
   }
 
+  /** A terminal login can replace the identity behind the same account id. */
+  forget(accountId: string): void {
+    this.cached.delete(accountId)
+  }
+
   /** Forget every cached snapshot, for example after the account list changed. */
   clear(): void {
     this.cached.clear()
@@ -446,12 +475,22 @@ export class QuotaReader {
 
   private readonly unhealthyHosts = new Map<string, number>()
 
+  private signedOut(accountId: string): QuotaSnapshot {
+    this.cached.delete(accountId)
+    return {
+      status: 'error', updatedAt: new Date().toISOString(), groups: [],
+      error: 'Account is not signed in to Antigravity.', notSignedIn: true,
+    }
+  }
+
   private async fetch(accountId: string, env: NodeJS.ProcessEnv, layout?: AccountLayout): Promise<QuotaSnapshot> {
     const useCloudCode = this.source() === 'cloudcode'
     if (layout !== undefined && useCloudCode) {
       try {
         const inspected = await inspectCloudCodeAccount({
           layout,
+          binary: this.binary(),
+          version: this.version(),
           env,
           runCommand: this.run,
           unhealthyHosts: this.unhealthyHosts,
@@ -501,33 +540,30 @@ export class QuotaReader {
 
     const binary = this.binary()
     if (binary === undefined) return { status: 'error', updatedAt: new Date().toISOString(), groups: [], error: 'agy binary not resolved yet' }
-    if (layout !== undefined) {
-      // Running `agy -p /usage` against an account with no stored OAuth credential
-      // triggers interactive browser sign-in (`Print mode: triggering interactive OAuth`)
-      // and blocks until the 45s timeout kills the subprocess. Check stored credentials
-      // first so unsigned-in accounts fail fast without opening a browser window.
-      const stored = await readStoredCredentialRaw(
-        layout,
-        this.run,
-        process.platform,
-        raw => raw.trim().length > 0,
-      ).catch(() => undefined)
-      if (stored === undefined) {
-        this.cached.delete(accountId)
-        return {
-          status: 'error',
-          updatedAt: new Date().toISOString(),
-          groups: [],
-          error: 'Account is not signed in to Antigravity.',
-          notSignedIn: true,
+    try {
+      const version = this.version() ?? await readVersion(binary, this.run)
+      const argv = usageCommand(binary, version)
+      // Only legacy print mode can open a browser. Modern agy is authoritative
+      // even when its login is private to WinCred or a desktop secret service.
+      if (layout && argv[1] === '-p') {
+        const stored = await readStoredCredentialRaw({ ...layout, env }, this.run)
+        if (!stored) {
+          if (process.platform !== 'win32' || !layout.system || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === '1') {
+            return this.signedOut(accountId)
+          }
+          // Pre-1.5.22: check only this target's metadata, never export the secret.
+          const probe = await this.run(['cmdkey.exe', '/list:gemini:antigravity'], 5_000, env)
+          if (probe.code !== 0) throw new Error('Could not check Windows Antigravity sign-in. Update agy and retry.')
+          if (!/(?:^|[=\s])gemini:antigravity\s*$/im.test(probe.stdout)) return this.signedOut(accountId)
         }
       }
-      if (!layout.system && process.platform !== 'darwin') {
-        syncOAuthToken(layout.geminiDir, layout.homeDir, true)
+      if (layout && !layout.system && process.platform !== 'darwin') {
+        if (!syncOAuthToken(layout.geminiDir, layout.homeDir, true, env)) return this.signedOut(accountId)
       }
-    }
-    try {
-      const result = await this.run([binary, '-p', '/usage', '--output-format', 'json'], 45_000, env)
+      const result = await this.run(argv, 45_000, env)
+      if (argv[1] === 'usage' && usageRequiresLogin(result.stdout, result.stderr)) {
+        return this.signedOut(accountId)
+      }
       if (result.code !== null && result.code !== 0 && result.stdout.trim().length === 0) {
         throw new Error(result.stderr.trim() || `agy /usage exited with code ${String(result.code)}`)
       }
@@ -561,6 +597,16 @@ export class QuotaReader {
       }
     }
   }
+}
+
+/** Never infer sign-out from an exit code, a transient network error or a warning on success. */
+function usageRequiresLogin(stdout: string, stderr: string): boolean {
+  let error: string | undefined
+  if (stdout.trim()) {
+    try { error = extractUsageError(JSON.parse(stdout)) } catch { return false }
+    if (!error) return false
+  }
+  return /^(?:error:\s*)?(?:please sign in to view account usage|(?:you are |account is )?not (?:signed|logged) in|authentication required)\b/im.test((error ?? stderr).trim())
 }
 
 function extractUsageError(parsed: {

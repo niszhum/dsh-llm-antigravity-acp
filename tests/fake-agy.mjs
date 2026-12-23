@@ -358,9 +358,8 @@ function beginPlanPart(s, part) {
  * @returns the ACP prompt result.
  */
 async function runPlanStage(s, stage) {
-  const parts = stage.tool !== undefined && stage.afterTool !== undefined ? [stage, stage.afterTool] : [stage]
   let text = ''
-  for (const part of parts) {
+  for (let part = stage; part !== undefined; part = part.tool ? part.afterTool : undefined) {
     beginPlanPart(s, part)
     if (Array.isArray(part.builtins)) {
       for (const b of part.builtins) {
@@ -380,7 +379,12 @@ async function runPlanStage(s, stage) {
       if (part.text === undefined && !Array.isArray(part.chunks)) text += `${res} `
     }
     if (part.tool !== undefined) {
-      const result = await runToolCall(s, part.tool.name, part.tool.args ?? {})
+      const { name, args = {}, lazy } = part.tool
+      // agy 1.6.1 reports lazy-loaded MCP calls as a native execute wrapper.
+      const result = await runToolCall(s, name, args, lazy ? {
+        reportName: 'call_mcp_tool', kind: 'execute', title: `MCP Tool ${name}`, structured: null,
+        rawInput: { ServerName: 'dsh', ToolName: name, Arguments: args },
+      } : {})
       if (s.cancelled) return { stopReason: 'cancelled' }
       if (part.text === undefined && !Array.isArray(part.chunks)) text += `RESULT(${part.tool.name})=${result}`
     }

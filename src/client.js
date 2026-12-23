@@ -192,7 +192,7 @@ window.__ModuleLoader__.load({
     }
     const isThirdPartyGroup = (group) => {
       const name = (group && group.name) || ''
-      return /claude|gpt|oss/i.test(name) && !/gemini/i.test(name)
+      return /claude|gpt|oss|3p|third[-_\s]*party/i.test(name) && !/gemini/i.test(name)
     }
     const groupKindOf = (group) => {
       if (group && group.kind) return group.kind
@@ -234,10 +234,16 @@ window.__ModuleLoader__.load({
       const entitledModels = Array.isArray(quota.availableModels) ? quota.availableModels : null
       const disabledModels = Array.isArray(quota.disabledModels) ? quota.disabledModels : []
       const tier = quota.subscriptionTier || null
-      const argonDenied = () => disabledModels.some((entry) => entry === model || /argon/i.test(String(entry)))
-        || (entitledModels !== null && entitledModels.length > 0
-          && !entitledModels.some((entry) => entry && (entry.id === model || /argon/i.test(String(entry.id || '')))))
-        || tier === 'PRO' || tier === 'FREE'
+      const lowerModel = String(model || '').toLowerCase()
+      const explicitlyDenied = disabledModels.some((entry) => {
+        const e = String(entry || '').toLowerCase()
+        return e === lowerModel || lowerModel.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lowerModel))
+      }) || (entitledModels !== null && entitledModels.length > 0 && !entitledModels.some((entry) => {
+        const e = String((entry && entry.id) || '').toLowerCase()
+        return e === lowerModel || lowerModel.startsWith(`${e}-`) || (/argon/i.test(e) && /argon/i.test(lowerModel))
+      }))
+      if (explicitlyDenied) return { family, entitled: false, reason: 'model-not-entitled' }
+      const argonDenied = () => tier === 'PRO' || tier === 'FREE'
       if (family === 'argon') {
         const argon = pick('argon')
         if (argon) return { family, entitled: true, group: argon }
@@ -436,6 +442,10 @@ window.__ModuleLoader__.load({
       '.dsh-agy-tier-ultra{background:color-mix(in srgb, var(--dsw-alias-state-done-primary) 13%, transparent);color:var(--dsw-alias-state-done-primary)}',
       '.dsh-agy-tier-pro{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, transparent);color:var(--dsw-alias-state-business-primary)}',
       '.dsh-agy-tier-enterprise{background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 13%, transparent);color:var(--dsw-alias-state-success-primary)}',
+      '.dsh-agy-tier-enterprise-premium{background:color-mix(in srgb, var(--dsw-alias-state-success-primary) 18%, transparent);color:var(--dsw-alias-state-success-primary);box-shadow:inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-success-primary) 38%, transparent)}',
+      '.dsh-agy-tier-enterprise-ultra{background:color-mix(in srgb, var(--dsw-alias-state-done-primary) 16%, transparent);color:var(--dsw-alias-state-done-primary);box-shadow:inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-done-primary) 38%, transparent)}',
+      '.dsh-agy-tier-paygo{background:color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent));color:var(--dsw-alias-state-success-primary);box-shadow:inset 0 0 0 0.5px color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, transparent)}',
+      '.dsh-agy-quota-desc{font-size:12px;line-height:17px;white-space:normal;text-align:right;color:var(--dsw-alias-label-secondary)}',
       '.dsh-agy-sched{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;corner-shape:round;font-size:11px;line-height:18px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}',
       '.dsh-agy-modal{width:min(540px, calc(100vw - 32px)) !important;max-width:540px !important}',
       '.dsh-agy-editor-modal{display:flex;flex-direction:column;gap:14px;padding:4px 0;width:100%;min-width:0;box-sizing:border-box}',
@@ -690,7 +700,7 @@ window.__ModuleLoader__.load({
           'aria-label': `${props.label} ${current ? current.label : ''}`.trim(),
           // The hover bubble is not reachable from the keyboard, so the row
           // itself carries the same explanation as its accessible description.
-          'aria-description': props.hint || undefined,
+          'aria-description': [props.note, props.hint].filter(Boolean).join(' ') || undefined,
           disabled: props.disabled,
           'data-interactive': 'true',
           className: 'dsh-agy-row',
@@ -703,7 +713,8 @@ window.__ModuleLoader__.load({
               : null),
           h('span', { className: 'dsh-agy-value' }, current ? current.label : '—'),
           chevron(isOpen)),
-        isOpen ? h('div', { className: 'dsh-agy-options' },
+        props.note && !(menu && isOpen) ? h('div', { className: 'dsh-agy-muted', style: { padding: '0 10px 6px' } }, props.note) : null,
+        isOpen ? h('div', { className: 'dsh-agy-options', ...(menu ? { style: { maxHeight: 'min(158px, 36vh)', overflowY: 'auto' } } : {}) },
           ...props.options.map((option) => h('button', {
             key: String(option.value),
             type: 'button',
@@ -968,9 +979,34 @@ window.__ModuleLoader__.load({
           paused ? null : h('span', { className: 'dsh-agy-chip-reset' }, resetLabel(b.resetTime)))
       }))
 
-    const quotaRow = (group, label) => (group && (group.buckets || []).length > 0
-      ? h(InfoRow, { label }, quotaChips(group.buckets))
-      : null)
+    const formatManagedQuotaDescription = (description) => {
+      const desc = String(description || '').trim()
+      if (/not included in base quota/i.test(desc)) {
+        return t(desc, '不含基础配额，需管理员开启按量付费（PAYG）')
+      }
+      if (/draws from your quota|shared quota|managed by your administrator|pay-as-you-go/i.test(desc)) {
+        return t(desc, '组织分配配额（由管理员统一管理，无个人 5 小时/每周重置条）')
+      }
+      if (desc.length > 0) return desc
+      return t(
+        'Managed by your organization administrator; personal 5h/weekly reset bars do not apply.',
+        '组织配额由管理员统一管理，不提供个人 5 小时/每周进度条。',
+      )
+    }
+
+    const quotaRow = (group, label) => {
+      if (!group) return null
+      if ((group.buckets || []).length > 0) return h(InfoRow, { label }, quotaChips(group.buckets))
+      const desc = typeof group.description === 'string' ? group.description.trim() : ''
+      if (desc.length > 0) {
+        return h(InfoRow, { label }, h('span', {
+          className: 'dsh-agy-quota-desc',
+          title: desc,
+          'data-agy-quota-managed': 'true',
+        }, formatManagedQuotaDescription(desc)))
+      }
+      return null
+    }
 
     const miniChevron = (open) => h('svg', {
       viewBox: '0 0 24 24', width: 12, height: 12, fill: 'none', 'aria-hidden': 'true',
@@ -982,6 +1018,7 @@ window.__ModuleLoader__.load({
     const quotaGroupLabel = (group) => {
       const raw = String((group && group.name) || '').trim()
       if (raw === 'Gemini Models' || raw === 'Gemini') return t('Gemini quota', 'Gemini 额度')
+      if (raw === 'Third-Party Models') return t('Third-party quota', '第三方模型额度')
       if (raw === 'Claude and GPT models' || raw === 'Claude') return t('Claude quota', 'Claude 额度')
       if (group && group.kind === 'argon') return t('Gemini 4 Argon (weekly)', 'Gemini 4 Argon（独立周限）')
       if (raw === 'Gemini 4 Carbon / Argon' || raw === 'Gemini 4 Carbon / Argon / 3.8') return t('Gemini / Carbon / Argon quota', 'Gemini / Carbon / Argon 额度')
@@ -990,17 +1027,97 @@ window.__ModuleLoader__.load({
       return t(`${raw} quota`, `${raw} 额度`)
     }
 
+    /**
+     * Derive canonical tier, short pill label, visual tone, and tooltip title
+     * from `(subscriptionTier, subscriptionName)`. Handles all personal plans
+     * (`ULTRA` / `PRO` / `PLUS` / `FREE`) and Google Business / Workspace /
+     * Gemini Teams / Pay-As-You-Go / Gemini Enterprise editions.
+     */
+    const resolvePlanBadge = (tier, tierName) => {
+      const rawTier = String(tier || '').trim().toUpperCase()
+      const name = String(tierName || '').trim()
+      const lower = name.toLowerCase()
+      if (!rawTier && !name) return null
+
+      if (/(?:^|[-_\s])teams?(?:[-_\s]|$)/.test(lower)) {
+        if (lower.includes('premium')) {
+          return { tier: 'ENTERPRISE', plan: 'teams-premium', label: 'TEAMS PREMIUM', pillLabel: 'Teams Premium', tone: 'enterprise-premium', title: name || 'Gemini Teams Premium' }
+        }
+        if (lower.includes('standard')) {
+          return { tier: 'ENTERPRISE', plan: 'teams-standard', label: 'TEAMS STANDARD', pillLabel: 'Teams Standard', tone: 'enterprise', title: name || 'Gemini Teams Standard' }
+        }
+        return { tier: 'ENTERPRISE', plan: 'teams', label: 'TEAMS', pillLabel: 'Gemini Teams', tone: 'enterprise', title: name || 'Gemini Teams' }
+      }
+      if (lower.includes('ultra') && (lower.includes('business') || lower.includes('workspace'))) {
+        return { tier: 'ENTERPRISE', plan: 'ultra-business', label: 'ULTRA BUSINESS', pillLabel: 'Ultra Business', tone: 'enterprise-ultra', title: name || 'Google AI Ultra for Business' }
+      }
+      if (lower.includes('paygo') || /pay[-_\s]+as[-_\s]+you[-_\s]+go/.test(lower)) {
+        if (lower.includes('workspace') || lower.includes('business')) {
+          return { tier: 'ENTERPRISE', plan: 'workspace-paygo', label: 'WORKSPACE PAYG', pillLabel: 'Workspace PAYG', tone: 'paygo', title: name || 'Workspace Pay-As-You-Go' }
+        }
+        return { tier: 'ENTERPRISE', plan: 'enterprise-paygo', label: 'ENTERPRISE PAYG', pillLabel: 'Enterprise PAYG', tone: 'paygo', title: name || 'Gemini Enterprise Pay-as-you-go' }
+      }
+      if (lower.includes('workspace') || /expanded[-_\s]+access/.test(lower)) {
+        return { tier: 'ENTERPRISE', plan: 'workspace', label: 'WORKSPACE', pillLabel: 'Workspace', tone: 'enterprise', title: name || 'Google Workspace' }
+      }
+      if (lower.includes('enterprise')) {
+        if (lower.includes('ultra')) {
+          return { tier: 'ENTERPRISE', plan: 'enterprise-ultra', label: 'ENTERPRISE ULTRA', pillLabel: 'Enterprise Ultra', tone: 'enterprise-ultra', title: name }
+        }
+        if (lower.includes('plus')) {
+          return { tier: 'ENTERPRISE', plan: 'enterprise-plus', label: 'ENTERPRISE PLUS', pillLabel: 'Enterprise Plus', tone: 'enterprise-premium', title: name }
+        }
+        if (lower.includes('edu')) {
+          return { tier: 'ENTERPRISE', plan: 'enterprise-edu', label: 'ENTERPRISE EDU', pillLabel: 'Enterprise Edu', tone: 'enterprise', title: name }
+        }
+        if (lower.includes('standard')) {
+          return { tier: 'ENTERPRISE', plan: 'enterprise-standard', label: 'ENTERPRISE STD', pillLabel: 'Enterprise', tone: 'enterprise', title: name }
+        }
+        if (lower.includes('business') && lower.includes('premium')) {
+          return { tier: 'ENTERPRISE', plan: 'business-premium', label: 'BUSINESS PREMIUM', pillLabel: 'Business Premium', tone: 'enterprise-premium', title: name }
+        }
+        if (lower.includes('business')) {
+          return { tier: 'ENTERPRISE', plan: 'business', label: 'BUSINESS', pillLabel: 'Business', tone: 'enterprise', title: name }
+        }
+        return { tier: 'ENTERPRISE', plan: 'enterprise', label: 'ENTERPRISE', pillLabel: 'Enterprise', tone: 'enterprise', title: name || 'Enterprise' }
+      }
+      if (lower.includes('business')) {
+        if (lower.includes('premium')) {
+          return { tier: 'ENTERPRISE', plan: 'business-premium', label: 'BUSINESS PREMIUM', pillLabel: 'Business Premium', tone: 'enterprise-premium', title: name }
+        }
+        return { tier: 'ENTERPRISE', plan: 'business', label: 'BUSINESS', pillLabel: 'Business', tone: 'enterprise', title: name }
+      }
+      if (rawTier === 'ENTERPRISE') {
+        return { tier: 'ENTERPRISE', plan: 'enterprise', label: 'ENTERPRISE', pillLabel: 'Enterprise', tone: 'enterprise', title: name || 'Enterprise' }
+      }
+      if (rawTier === 'ULTRA') {
+        return { tier: 'ULTRA', plan: 'ultra', label: 'ULTRA', pillLabel: 'Ultra', tone: 'ultra', title: name || 'Google AI Ultra' }
+      }
+      if (rawTier === 'PRO') {
+        return { tier: 'PRO', plan: 'pro', label: 'PRO', pillLabel: 'Pro', tone: 'pro', title: name || 'Google AI Pro' }
+      }
+      if (rawTier === 'FREE' && /(?:^|[-_\s])plus(?:[-_\s]|$)/.test(lower)) {
+        return { tier: 'FREE', plan: 'plus', label: 'PLUS', pillLabel: 'Plus', tone: 'free', title: name || 'Google AI Plus' }
+      }
+      const key = rawTier || 'FREE'
+      return { tier: key, plan: key.toLowerCase(), label: key, pillLabel: key, tone: 'free', title: name || key }
+    }
+
     const tierBadge = (tier, tierName) => {
-      const key = String(tier || '').trim().toUpperCase()
-      if (!key) return null
-      const mod = key === 'ULTRA' ? ' dsh-agy-tier-ultra'
-        : key === 'PRO' ? ' dsh-agy-tier-pro'
-          : key === 'ENTERPRISE' ? ' dsh-agy-tier-enterprise' : ''
+      const info = resolvePlanBadge(tier, tierName)
+      if (!info) return null
+      const mod = info.tone === 'ultra' ? ' dsh-agy-tier-ultra'
+        : info.tone === 'pro' ? ' dsh-agy-tier-pro'
+          : info.tone === 'enterprise-ultra' ? ' dsh-agy-tier-enterprise-ultra'
+            : info.tone === 'enterprise-premium' ? ' dsh-agy-tier-enterprise-premium'
+              : info.tone === 'paygo' ? ' dsh-agy-tier-paygo'
+                : info.tone === 'enterprise' ? ' dsh-agy-tier-enterprise' : ''
       return h('span', {
         className: `dsh-agy-tier${mod}`,
-        title: tierName || key,
-        'data-agy-tier': key,
-      }, key)
+        title: info.title,
+        'data-agy-tier': info.tier,
+        'data-agy-plan': info.plan,
+      }, info.label)
     }
 
     const schedBadge = (row) => {
@@ -1028,6 +1145,7 @@ window.__ModuleLoader__.load({
       const busy = props.busy === true
       const groups = quota && Array.isArray(quota.groups) ? quota.groups : []
       const planName = (quota && quota.subscriptionName) || row.subscriptionName || ''
+      const planBadge = resolvePlanBadge((quota && quota.subscriptionTier) || row.subscriptionTier, planName)
       const headTitle = planName
         ? t(`Account quota · ${planName}`, `账号额度 · ${planName}`)
         : t('Account quota', '账号额度')
@@ -1035,6 +1153,11 @@ window.__ModuleLoader__.load({
         ? quota.availableModels
         : (Array.isArray(row.availableModels) && (row.subscriptionTier || (quota && quota.subscriptionTier)) ? row.availableModels : [])
       const disabledList = (quota && Array.isArray(quota.disabledModels) ? quota.disabledModels : (Array.isArray(row.disabledModels) ? row.disabledModels : []))
+      const renderedRows = groups.map((group, idx) => {
+        const content = quotaRow(group, quotaGroupLabel(group))
+        return content ? h('div', { key: `${group.kind || 'g'}-${idx}` }, content) : null
+      }).filter(Boolean)
+      const showManagedFallback = renderedRows.length === 0 && quota && quota.status === 'ok' && planBadge && planBadge.tier === 'ENTERPRISE'
       return h('div', { className: 'dsh-agy-quota-drawer', 'data-agy-quota': row.id },
         h('div', { className: 'dsh-agy-quota-head' },
           h('span', { className: 'dsh-agy-quota-title' }, headTitle),
@@ -1048,7 +1171,10 @@ window.__ModuleLoader__.load({
           : quota && quota.status === 'error' && groups.length === 0
             ? h('div', { className: 'dsh-agy-quota-error' }, formatQuotaError(quota, t('Quota is unavailable', '额度不可用')))
             : h('div', { className: 'dsh-agy-list' },
-              ...groups.map((group, idx) => h('div', { key: `${group.kind || 'g'}-${idx}` }, quotaRow(group, quotaGroupLabel(group)))),
+              ...renderedRows,
+              showManagedFallback
+                ? h('div', { className: 'dsh-agy-quota-note', 'data-agy-quota-managed': 'true' }, formatManagedQuotaDescription(''))
+                : null,
               entitled.length > 0
                 ? h('div', { className: 'dsh-agy-quota-note' },
                   t(
@@ -1245,6 +1371,10 @@ window.__ModuleLoader__.load({
       const pVal = clampInt(draft.priority, 1, 999, 1)
       const wVal = clampInt(draft.weight, 1, 100, 1)
       const setDraft = (patch) => props.onDraftChange(patch)
+      const globalWindow = props.context?.contextWindow
+      const accountWindowNote = globalWindow && props.context.contextSource !== 'pending'
+        ? t(`Global ceiling: ${tokens(globalWindow)}. Accounts can only lower it.`, `全局上限 ${tokens(globalWindow)}，账号只能调低窗口。`)
+        : t('Auto follows the global window.', '自动跟随全局窗口。')
 
       return h(Modal, {
         open: true,
@@ -1366,7 +1496,8 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onClick: () => setDraft({ contextWindow: option.value }),
             style: { fontWeight: draft.contextWindow === option.value ? 500 : 400 },
-          }, option.value === 0 ? t('Follow global default', '跟随全局默认') : option.label))),
+          }, option.value === 0 ? t('Follow global default', '跟随全局默认') : option.label)),
+          h('span', { className: 'dsh-agy-muted', 'data-agy-context-note': 'account', style: { flexBasis: '100%' } }, accountWindowNote)),
         h(MS.ModelSelectionBlock, {
           adapter: antigravityAccountAdapter(props.client, row.id, t('Routable models', '账号调度模型')),
           disabled: busy,
@@ -1771,6 +1902,7 @@ window.__ModuleLoader__.load({
           busy,
           runningKind: activeEditorRow !== null && busyId === activeEditorRow.id ? pending.kind : null,
           client: props.client,
+          context: props.context,
           error: activeEditorRow === null ? null : (rowErrors[activeEditorRow.id] || null),
           onClose: closeEditor,
           onSave: () => { void saveEditor(activeEditorRow) },
@@ -1899,7 +2031,7 @@ window.__ModuleLoader__.load({
       }, [open])
 
       if (!active) return null
-      // Route health covers Gemini 4 flagship families (Hydrogen, Neon, Carbon, and Argon).
+      // Route health requires family-specific calibrated signals; Helium shares quota, not this fingerprint.
       const isFlagship = /argon|carbon|hydrogen|neon/i.test(String((selection && selection.model) || ''))
       const healthMap = runtimeStatus && runtimeStatus.sessionHealth && typeof runtimeStatus.sessionHealth === 'object'
         ? runtimeStatus.sessionHealth
@@ -1932,22 +2064,37 @@ window.__ModuleLoader__.load({
       const planText = quota && (quota.subscriptionName || quota.subscriptionTier)
         ? String(quota.subscriptionName || quota.subscriptionTier)
         : ''
+      const planBadge = quota ? resolvePlanBadge(quota.subscriptionTier, quota.subscriptionName) : null
       const attribution = [accountText, planText].filter(Boolean).join(' · ')
       const rawBuckets = group ? group.buckets : []
       const buckets = sortBuckets(rawBuckets)
       const primary = rawBuckets.find(isWeeklyBucket) || rawBuckets[0]
       const short = buckets.find((b) => isShortBucket(b) && !bucketPaused(b))
       const secondary = primary ? buckets.filter((b) => b !== primary) : []
+      const groupDescription = group && typeof group.description === 'string' ? group.description.trim() : ''
+      const managedQuota = !!(quota && quota.status === 'ok' && !unavailable && !primary
+        && (groupDescription.length > 0 || (planBadge && planBadge.tier === 'ENTERPRISE')))
       const pillBucket = short && (
         short.remainingFraction <= 0.005
         || (short.remainingFraction < 0.15 && (!primary || short.remainingFraction < primary.remainingFraction))
       ) ? short : primary
-      const pillPrefix = !pillBucket ? (unavailable ? familyShort : t('Wk', '周')) : (isWeeklyBucket(pillBucket) ? t('Wk', '周') : windowLabel(pillBucket))
-      const pillValue = pillBucket ? pct(pillBucket.remainingFraction) : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
+      const pillPrefix = managedQuota
+        ? ''
+        : !pillBucket
+          ? (unavailable ? familyShort : t('Wk', '周'))
+          : (isWeeklyBucket(pillBucket) ? t('Wk', '周') : windowLabel(pillBucket))
+      const pillValue = pillBucket
+        ? pct(pillBucket.remainingFraction)
+        : managedQuota
+          ? ((planBadge && planBadge.pillLabel) || t('Org quota', '组织配额'))
+          : unavailable ? t('n/a', '未开通') : error ? '!' : '…'
       const displayError = formatQuotaError(quota, error)
+      const managedNote = managedQuota ? formatManagedQuotaDescription(groupDescription) : ''
       const baseTooltip = unavailable
         ? `${family}${t(' is not included in this account', ' 未包含在当前账号的订阅中')}${attribution ? ` · ${attribution}` : ''}`
-        : pillTitle(primary, short, displayError, family)
+        : managedQuota
+          ? `${family} · ${planText || t('Organization quota', '组织配额')} — ${managedNote}${accountText ? ` · ${accountText}` : ''}`
+          : pillTitle(primary, short, displayError, family)
       // Name the account behind the number: two signed-in plans must never look
       // like one shared quota.
       const tooltipBase = !unavailable && primary && attribution.length > 0
@@ -1967,17 +2114,18 @@ window.__ModuleLoader__.load({
           'data-agy-quota-model': selection.model || '',
           'data-agy-quota-account': accountText,
           'data-agy-quota-plan': planText,
-          'data-agy-quota-entitled': unavailable ? 'false' : primary ? 'true' : 'pending',
+          'data-agy-quota-entitled': unavailable ? 'false' : (primary || managedQuota) ? 'true' : 'pending',
+          ...(managedQuota ? { 'data-agy-quota-managed': 'true' } : {}),
           onClick: () => { setOpen(!open); if (!open) void refresh(false) },
         },
           pillBucket ? bar(pillBucket.remainingFraction, 24, 4) : null,
           h('span', { style: { display: 'inline-flex', alignItems: 'baseline', gap: 3, fontVariantNumeric: 'tabular-nums' } },
-            h('span', null, pillPrefix),
-            ' ',
+            pillPrefix ? h('span', null, pillPrefix) : null,
+            pillPrefix ? ' ' : null,
             h('span', {
               style: {
                 fontWeight: 500,
-                color: !primary && error ? 'var(--dsw-alias-state-error-primary)' : 'inherit',
+                color: !primary && !managedQuota && error ? 'var(--dsw-alias-state-error-primary)' : 'inherit',
                 opacity: unavailable ? 0.66 : 1,
               },
             }, pillValue)),
@@ -2014,7 +2162,7 @@ window.__ModuleLoader__.load({
             whiteSpace: 'nowrap',
           },
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: primary ? 9 : 6 } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: primary || managedQuota ? 9 : 6 } },
             h('span', { style: { fontWeight: 500, fontSize: 12 } }, t('Quota', '额度')),
             h('button', {
               type: 'button',
@@ -2031,7 +2179,23 @@ window.__ModuleLoader__.load({
               t(`${family} is not included in this account${planText ? ` (${planText})` : ''}`, `${family} 未包含在此账号的订阅中${planText ? `（${planText}）` : ''}`),
               h('div', { style: { marginTop: 4, opacity: 0.72 } },
                 t('Switch to an account that offers it, or pick another model.', '请切换到有该权限的账号，或改选其他模型。')))
-            : !primary ? h('div', { style: { opacity: 0.68, whiteSpace: 'normal' } }, displayError || t('Loading…', '读取中…')) : null,
+            : managedQuota
+              ? h('div', {
+                'data-agy-quota-managed': 'true',
+                style: {
+                  padding: '9px 10px',
+                  borderRadius: 'var(--dsw-radius-sm)',
+                  background: 'var(--dsw-alias-bg-module-platform)',
+                  border: '0.5px solid var(--dsw-alias-border-l2)',
+                  whiteSpace: 'normal',
+                },
+              },
+                h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 } },
+                  h('span', { style: { fontWeight: 500, opacity: 0.9 } }, planText || t('Organization plan', '企业/团队套餐')),
+                  h('span', { style: { opacity: 0.62, fontSize: 11 } },
+                    planBadge && planBadge.tone === 'paygo' ? t('Pay-as-you-go', '按量计费') : t('Managed quota', '组织配额'))),
+                h('div', { style: { fontSize: 11.5, lineHeight: 1.5, opacity: 0.78 } }, managedNote))
+              : !primary ? h('div', { style: { opacity: 0.68, whiteSpace: 'normal' } }, displayError || t('Loading…', '读取中…')) : null,
           primary ? h('div', {
             key: primary.id || 'primary',
             'data-bucket-window': primary.window || primary.id,
@@ -2140,13 +2304,56 @@ window.__ModuleLoader__.load({
           : null)
     }
 
-    /** Context-window choices, shared by the Settings row and the menu row. */
-    const windowOptions = () => [
-      { value: 0, label: t('Auto (1M)', '自动 (1M)') },
-      { value: 900000, label: '900K' },
-      { value: 512000, label: '512K' },
-      { value: 256000, label: '256K' },
-    ]
+    // Never turn the requested preference into a capacity. Older hosts only know the global value.
+    const contextSnapshotOf = (s) => s && ({
+      configuredContextWindow: Number(s.configuredContextWindow) || 0,
+      contextWindow: Number(s.contextWindow) || 0,
+      contextWindows: s.contextWindows,
+      contextLimits: s.contextLimits,
+      contextSource: s.contextSource || s.unlock?.status || 'unknown',
+    })
+    const windowOptions = (snapshot, model) => {
+      const requested = snapshot?.configuredContextWindow || 0
+      const perModel = model && snapshot?.contextWindows?.[model]
+      const effective = perModel || snapshot?.contextWindow
+      const label = model && !perModel ? t('global ', '全局 ') : ''
+      const auto = t('Auto', '自动')
+      const values = [0, 900000, 750000, 512000, 256000]
+      if (!values.includes(requested)) values.push(requested)
+      return values.map(value => {
+        let name = value ? tokens(value) : auto
+        if (value === requested && snapshot?.contextSource === 'pending') {
+          name += t(' · pending', ' · 待检测')
+        } else if (value === requested && effective > 0) {
+          if (!value) name = `${auto} (${label}${tokens(effective)})`
+          else if (effective < value) name += ` → ${label}${tokens(effective)}`
+        } else if ((snapshot?.contextSource === 'official' && value > 786432)
+          || (model?.startsWith('gemini-helium') && value > 512000)
+          || (['locked', 'unknown'].includes(snapshot?.contextSource) && value > 256000)) {
+          name += t(' (capped)', '（受限）')
+        }
+        return { value, label: name }
+      })
+    }
+    const contextNote = (snapshot, model) => {
+      if (!snapshot) return ''
+      const { contextSource: source, contextWindow: global, configuredContextWindow: requested } = snapshot
+      if (source === 'pending' || source === 'unknown') return model
+        ? t('Refresh in Antigravity settings to check the CLI.', '请在 Antigravity 设置中刷新检测。')
+        : t('Click Refresh above to recheck the CLI window.', '点击右上角「刷新」重新检测 CLI 窗口。')
+      if (source === 'locked') return t('Legacy CLI: extended context not enabled.', '旧版 CLI 未启用扩展窗口。')
+      const reason = model && snapshot.contextLimits?.[model]
+      if (reason === 'model') return t('Limited by this model.', '已达到该模型的窗口上限。')
+      if (reason === 'account') return t('Limited by a serving account.', '受可用账号的窗口或环境配置限制。')
+      if (reason === 'busy') return t('Waiting for active requests to finish.', '当前请求结束后更新窗口。')
+      if (model && snapshot.contextWindows?.[model] < global) return t('Limited by the model or a serving account.', '当前窗口受模型或可用账号限制。')
+      if (global > 0 && requested > global) return t('Limited by the ACP compaction policy or your environment.', '受 ACP 压缩策略或环境变量限制。')
+      return ''
+    }
+    const windowHintProps = () => ({ hint: t(
+      'Auto uses the CLI policy (normally 512K for agy 1.5.32+). A lower model or account limit takes precedence. Changes apply after active requests finish.',
+      '自动跟随 CLI 策略（agy 1.5.32 起通常为 512K）。模型或账号上限更低时取较小值。正在运行的请求结束后生效。',
+    ) })
 
     /** Route-health intervention levels for Gemini 4 Argon / Carbon steps the fingerprint flags. */
     const degradeOptions = () => [
@@ -2379,40 +2586,24 @@ window.__ModuleLoader__.load({
       { value: 8, label: t('8x', '8 段') },
     ]
 
-    // Cache the window preference, never provider identity: another Host on
-    // this origin may have registered the same model under a different id.
-    const SETTINGS_STORAGE_KEY = 'dsh.antigravity.settings.v1'
-    const readStoredSettings = () => {
-      try {
-        const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(SETTINGS_STORAGE_KEY)
-        const parsed = raw === null ? null : JSON.parse(raw)
-        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-      } catch { return null }
-    }
     const createSettingsStore = () => {
-      const stored = readStoredSettings()
       const listeners = new Set()
       const store = {
-        current: stored === null ? null : {
-          configuredContextWindow: Number(stored.configuredContextWindow) || 0,
-        },
+        current: null,
         subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
         getSnapshot: () => store.current,
         notify: () => { for (const listener of [...listeners]) listener() },
       }
       return store
     }
-    /** Remember the settings-bearing half of a status snapshot. */
+    /** Adopt the latest status snapshot; effective context state is never cached across loads. */
     const rememberSettings = (settingsStore, status) => {
       if (!settingsStore || !status || typeof status !== 'object') return
       const previous = settingsStore.current
       const provider = typeof status.provider === 'string' && status.provider || previous?.provider || PROVIDER
-      const configuredContextWindow = Number.isFinite(status.configuredContextWindow) ? status.configuredContextWindow : previous?.configuredContextWindow ?? 0
-      if (previous?.provider === provider && previous.configuredContextWindow === configuredContextWindow) return
-      settingsStore.current = { provider, configuredContextWindow }
-      try {
-        if (typeof localStorage !== 'undefined') localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ configuredContextWindow }))
-      } catch { /* storage may be unavailable; the in-memory copy still serves */ }
+      const next = { provider, ...contextSnapshotOf(status) }
+      if (JSON.stringify(previous) === JSON.stringify(next)) return
+      settingsStore.current = next
       settingsStore.notify()
     }
 
@@ -2520,6 +2711,8 @@ window.__ModuleLoader__.load({
       // Outside pointerdown or Escape collapses the open settings sub-list.
       useDismissOpenKey(openKey, setOpenKey, rootRef, null)
       const stateText = status ? { idle: t('Idle', '待命'), starting: t('Starting', '启动中'), ready: t('Connected', '已连接'), error: t('Error', '异常') }[status.state] : '…'
+      const context = contextSnapshotOf(status)
+      const contextSource = context?.contextSource
       // Status row: a semantic-color dot badge plus version / context / unlock
       // tags. All decoration is text-free so textOf() stays readable.
       const statusBadges = h('span', { className: 'dsh-agy-stack', style: { justifyContent: 'flex-end', alignItems: 'center', gap: 8 } },
@@ -2527,7 +2720,12 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-agy-dot', style: { background: stateDotColor(status && status.state) } }),
           stateText),
         h('span', { className: 'dsh-agy-tag' }, `v${(status && status.version) || '—'}`),
-        h('span', { className: 'dsh-agy-tag' }, tokens((status && status.contextWindow) || 0)),
+        h('span', { className: 'dsh-agy-tag', 'data-agy-context-tag': contextSource },
+          contextSource === 'pending' || !context?.contextWindow ? '…' : tokens(context.contextWindow)),
+        contextSource === 'official' ? h('span', { className: 'dsh-agy-tag' }, t('Official ACP', '官方 ACP')) : null,
+        contextSource === 'unknown' ? h('span', { className: 'dsh-agy-tag' }, t('Fallback', '保守上限')) : null,
+        contextSource === 'locked' ? h('span', { className: 'dsh-agy-tag' }, t('Locked', '未解锁')) : null,
+        contextSource === 'pending' ? h('span', { className: 'dsh-agy-tag' }, t('Pending', '待检测')) : null,
         status && status.unlock && status.unlock.status === 'unlocked' ? h('span', { className: 'dsh-agy-tag' }, t('Unlocked', '已解锁')) : null)
       return h('section', { className: 'antigravity-settings-card' },
         h('div', { className: 'dsh-agy-header' },
@@ -2568,7 +2766,9 @@ window.__ModuleLoader__.load({
             }) : null,
             h(ChoiceRow, {
               label: t('Window', '上下文窗口'),
-              options: windowOptions(),
+              ...windowHintProps(),
+              options: windowOptions(context),
+              note: contextNote(context),
               value: status.configuredContextWindow ?? 0,
               disabled: busy,
               open: openKey === 'window',
@@ -2614,7 +2814,18 @@ window.__ModuleLoader__.load({
               open: openKey === 'quotaSwitch',
               onToggle: (next) => setOpenKey(next ? 'quotaSwitch' : null),
               onChange: (v) => void applyPatch({ quotaSwitchThreshold: v }),
-            }))
+            }),
+            status.engineMode === 'native' && typeof status.mirrorNativeSteps === 'boolean' ? h(ChoiceRow, {
+              label: t('Native tool steps', '原生工具分步显示'),
+              hint: t('Show built-in tools as separate steps and post progress while waiting for background agents. Applies to the next turn.',
+                '把内置工具显示为独立步骤，等待后台子代理时可先发出阶段性回复。下个回合生效。'),
+              options: [{ value: true, label: t('On', '开启') }, { value: false, label: t('Off', '关闭') }],
+              value: status.mirrorNativeSteps,
+              disabled: busy,
+              open: openKey === 'mirrorNativeSteps',
+              onToggle: (next) => setOpenKey(next ? 'mirrorNativeSteps' : null),
+              onChange: (v) => void applyPatch({ mirrorNativeSteps: v }),
+            }) : null)
             : null,
           status ? h(DisplayAliases, { status, client: props.client, onStatus: adoptStatus }) : null,
           // Provider-level allowlist: the same block the Models page card renders.
@@ -2623,7 +2834,7 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onStatus: adoptStatus,
           }) : null,
-          status ? h(AccountsPanel, { accounts: status.accounts, client: props.client, onStatus: adoptStatus }) : null),
+          status ? h(AccountsPanel, { accounts: status.accounts, client: props.client, onStatus: adoptStatus, context }) : null),
         error ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, error) : null)
     }
 
@@ -2643,11 +2854,14 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null)
       const contextButtonRef = React.useRef(null)
       React.useEffect(() => {
-        if (!active) return undefined
+        if (!active || busy) return undefined
         let live = true
-        props.client.statusNow().then((s) => { if (live) rememberSettings(settingsStore, s) }).catch(() => { /* keep the last observation */ })
+        const current = settingsStore.current
+        props.client.statusNow().then(s => {
+          if (live && current === settingsStore.current) rememberSettings(settingsStore, s)
+        }).catch(() => { /* keep the last observation */ })
         return () => { live = false }
-      }, [active, props.client, settingsStore])
+      }, [active, selection?.model, openKey, busy, props.client, settingsStore])
       // Leaving the menu or locking the rows collapses any open panel.
       React.useEffect(() => {
         if (!active || props.locked) setOpenKey(null)
@@ -2679,11 +2893,14 @@ window.__ModuleLoader__.load({
           fail(error instanceof Error ? error.message : String(error))
         }).finally(() => setBusy(false))
       }
+      const model = selection && selection.model
       return h('div', { className: 'dsh-agy-list', ref: rootRef, onKeyDown },
         h(ChoiceRow, {
           menu: true,
           label: t('Context', '上下文'),
-          options: windowOptions(),
+          ...windowHintProps(),
+          options: windowOptions(settings, model),
+          note: contextNote(settings, model),
           value: settings.configuredContextWindow,
           disabled: props.locked || busy,
           open: openKey === 'context',

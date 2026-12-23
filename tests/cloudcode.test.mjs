@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   checkArgonEligibility,
-  configuredOAuthClients,
   deriveAccountModels,
   inspectCloudCodeAccount,
   normalizeCloudCodeQuotaGroups,
@@ -17,6 +16,7 @@ import {
   readAccountOAuthCredential,
 } from '../lib/cloudcode.js'
 import { PassThrough } from 'node:stream'
+import { readCachedPlan, writeCachedPlan } from '../lib/plan-cache.js'
 import { groupForModel, parseUsage } from '../lib/quota.js'
 import { AcpProcess } from '../lib/acp-process.js'
 import { apply as applyAntigravity } from '../lib/index.js'
@@ -298,19 +298,22 @@ test('inspectCloudCodeAccount refreshes expired OAuth tokens and falls back from
 
   const seenUrls = []
   const seenAuth = []
-  const previousClients = process.env.DSH_ANTIGRAVITY_OAUTH_CLIENTS
-  process.env.DSH_ANTIGRAVITY_OAUTH_CLIENTS = JSON.stringify([{ id: 'test-client', secret: 'test-secret' }])
-  let result
-  try {
-    result = await inspectCloudCodeAccount({
+  const renewals = []
+  const accountEnv = { HOME: layout.homeDir }
+  const result = await inspectCloudCodeAccount({
     layout,
     platform: 'linux',
-    runCommand: async () => ({ code: 1, stdout: '', stderr: '' }),
+    binary: 'fixture-agy',
+    env: accountEnv,
+    runCommand: async (args, timeout, env) => {
+      renewals.push({ args, timeout, env })
+      writeFileSync(join(appDir, 'antigravity-oauth-token'), JSON.stringify({
+        id_token_email: 'student@example.edu', token: { access_token: 'fresh-tok' },
+      }))
+      return { code: 0, stdout: '', stderr: '' }
+    },
     transport: async (url, headers) => {
       seenUrls.push(url)
-      if (url.includes('oauth2.googleapis.com/token')) {
-        return { status: 200, body: { access_token: 'fresh-tok' } }
-      }
       seenAuth.push(headers.authorization)
       if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
         return { status: 503, body: 'unavailable' }
@@ -343,15 +346,13 @@ test('inspectCloudCodeAccount refreshes expired OAuth tokens and falls back from
       }
       throw new Error(`unexpected ${url}`)
     },
-    })
-  } finally {
-    if (previousClients === undefined) delete process.env.DSH_ANTIGRAVITY_OAUTH_CLIENTS
-    else process.env.DSH_ANTIGRAVITY_OAUTH_CLIENTS = previousClients
-  }
+  })
 
   assert.ok(result)
   assert.equal(result.subscriptionTier, 'PRO')
   assert.equal(result.subscriptionName, 'Google AI Pro')
+  assert.deepEqual(renewals, [{ args: ['fixture-agy', '-p', '/usage', '--output-format', 'json'], timeout: 45000, env: accountEnv }])
+  assert.ok(seenUrls.every(url => !url.includes('oauth2.googleapis.com')))
   assert.ok(seenAuth.every(a => a === 'Bearer fresh-tok'))
   assert.ok(seenUrls.some(u => u.startsWith('https://daily-cloudcode-pa.sandbox.googleapis.com')))
   assert.deepEqual(result.models.map(m => m.id), ['gemini-3.8-flash'])
@@ -662,6 +663,22 @@ test('2026-12-02 Cloud Code lineup handles Hydrogen/Neon xhigh, tiered/sonar fil
   assert.equal(ultraGroups.groups[0].name, 'Gemini 4 Hydrogen / Neon')
 })
 
+test('Gemini Helium is a four-effort family in the shared Gemini pool, not a tier or Argon', () => {
+  const efforts = ['low', 'medium', 'high', 'xhigh']
+  const models = Object.fromEntries(efforts.map(e => [`gemini-helium-${e}`, { maxTokens: 1048576 }]))
+  const result = deriveAccountModels({ models }, [], 'ULTRA')
+  assert.deepEqual(result.models, [{ id: 'gemini-helium', name: 'Gemini Helium' }])
+  assert.deepEqual(result.effortsByModel['gemini-helium'], efforts)
+  const summary = [{ displayName: 'Gemini Models', buckets: [{ id: 'gemini-weekly', name: 'weekly', remainingFraction: 0.5 }] }]
+  const { groups } = normalizeCloudCodeQuotaGroups(summary, result.models, result.rawModels, 'PRO', false)
+  assert.equal(groups[0].name, 'Gemini Helium')
+  assert.equal(groups[0].kind, 'gemini')
+  assert.equal(groupForModel(groups, 'gemini-helium').kind, 'gemini')
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-helium'] }, 'gemini-helium-xhigh'), true)
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-helium-xhigh'] }, 'gemini-helium-high'), false)
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-4-hydrogen'] }, 'gemini-helium'), false)
+})
+
 test('parseUsage surfaces agy error responses and handles empty Go null slices on SUCCESS', () => {
   assert.throws(
     () => parseUsage(JSON.stringify({ status: 'ERROR', response: 'Eligibility check failed: region unsupported' })),
@@ -681,12 +698,172 @@ test('parseUsage surfaces agy error responses and handles empty Go null slices o
   )
 })
 
-test('configuredOAuthClients only uses DSH_ANTIGRAVITY_OAUTH_CLIENTS and ignores malformed entries', () => {
-  assert.deepEqual(configuredOAuthClients({}), [])
-  assert.deepEqual(configuredOAuthClients({ DSH_ANTIGRAVITY_OAUTH_CLIENTS: 'not json' }), [])
-  assert.deepEqual(configuredOAuthClients({ DSH_ANTIGRAVITY_OAUTH_CLIENTS: JSON.stringify({ id: 'x', secret: 'y' }) }), [])
-  assert.deepEqual(
-    configuredOAuthClients({ DSH_ANTIGRAVITY_OAUTH_CLIENTS: JSON.stringify([{ id: ' a ', secret: ' b ' }, { id: 'missing-secret' }, { secret: 'missing-id' }]) }),
-    [{ id: 'a', secret: 'b' }],
-  )
+test('Google Business, Teams, Workspace, PAYG, and Enterprise tiers normalize cleanly without misclassifying as PRO or FREE', () => {
+  const enterpriseTiers = [
+    'ws-gemini-teams-premium-tier',
+    'WS_GEMINI_TEAMS_PREMIUM_TIER',
+    'Gemini Teams Premium',
+    'ws-gemini-teams-standard-tier',
+    'WS_GEMINI_TEAMS_STANDARD_TIER',
+    'Gemini Teams Standard',
+    'ws-ai-ultra-business-tier',
+    'Google AI Ultra for Business',
+    'agy-business-paygo-tier',
+    'Workspace Pay-As-You-Go',
+    'gcp-ge-paygo-tier',
+    'Gemini Enterprise Pay-as-you-go',
+    'gcp-ge-plus-tier',
+    'gcp-ge-standard-tier',
+    'gcp-ge-standard-emerging-tier',
+    'gcp-ge-ultra-tier',
+    'gcp-ge-edu-tier',
+    'gcp-ge-edu-pro-tier',
+    'gcp-ge-frontline-worker-tier',
+    'gcp-ge-frontline-starter-tier',
+    'ge-business-tier',
+    'ge-business-trial-tier',
+    'ge-business-premium-tier',
+    'ge-essentials-tier',
+    'ge-workspace-business-starter-tier',
+    'ge-workspace-business-standard-tier',
+    'ge-workspace-business-plus-tier',
+    'ge-workspace-enterprise-starter-tier',
+    'ge-workspace-enterprise-standard-tier',
+    'ge-workspace-enterprise-plus-tier',
+    'ge-workspace-ai-expanded-access-tier',
+    'Google AI Expanded Access',
+    'enterprise-agent-tier',
+    'cs-standard-tier',
+    'gcp-standard-tier',
+  ]
+  for (const raw of enterpriseTiers) {
+    assert.equal(normalizeSubscriptionTier(raw), 'ENTERPRISE', `expected ${raw} to normalize to ENTERPRISE`)
+  }
+  assert.equal(normalizeSubscriptionTier('g1-plus-tier'), 'FREE')
+  assert.equal(normalizeSubscriptionTier('Google AI Plus'), 'FREE')
+  assert.equal(normalizeSubscriptionTier('Google AI Pro · Trial'), 'PRO')
+  assert.equal(normalizeSubscriptionTier('g1-ultra-lite-tier'), 'ULTRA')
+
+  // Real Gemini Teams Premium loadCodeAssist payload.
+  const teamsPremium = parseLoadCodeAssist({
+    cloudaicompanionProject: 'aicode-workspace',
+    currentTier: { id: 'free-tier', name: 'Antigravity' },
+    paidTier: { id: 'ws-gemini-teams-premium-tier', name: 'Gemini Teams Premium' },
+  })
+  assert.deepEqual(teamsPremium, {
+    projectId: 'aicode-workspace',
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Teams Premium',
+  })
+
+  // Missing paidTier.name derives an accurate plan name from paidTier.id instead of leaking currentTier.name.
+  const teamsStandardNoName = parseLoadCodeAssist({
+    currentTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+    paidTier: { id: 'ws-gemini-teams-standard-tier' },
+  })
+  assert.deepEqual(teamsStandardNoName, {
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Teams Standard',
+  })
+
+  // Enterprise plans carried on currentTier preserve their specific display name.
+  const enterprisePlus = parseLoadCodeAssist({
+    currentTier: { id: 'gcp-ge-plus-tier', name: 'Gemini Enterprise Plus' },
+  })
+  assert.deepEqual(enterprisePlus, {
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Enterprise Plus',
+  })
+
+  const workspacePaygo = parseLoadCodeAssist({
+    currentTier: { id: 'agy-business-paygo-tier', name: 'Antigravity' },
+  })
+  assert.deepEqual(workspacePaygo, {
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Workspace Pay-As-You-Go',
+  })
+})
+
+test('Gemini Teams Premium handles -paygo-disabled models, bucketless usage descriptions, and legacy plan.json reconciliation', () => {
+  const summaryGroups = [
+    {
+      displayName: 'Gemini Models',
+      description: 'Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.',
+      buckets: [],
+    },
+    {
+      displayName: 'Third-Party Models',
+      description: 'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+      buckets: [],
+    },
+  ]
+  const fetchAvailable = {
+    agentModelSorts: [{
+      displayName: 'Recommended',
+      groups: [{
+        modelIds: [
+          'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-neon-medium', 'gemini-4-neon-low',
+          'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low',
+          'gemini-helium-high', 'gemini-helium-xhigh', 'gemini-helium-medium', 'gemini-helium-low',
+          'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low',
+        ],
+      }],
+    }],
+    models: {
+      'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', maxTokens: 1048576 },
+      'gemini-4-neon-xhigh': { displayName: 'Gemini Neon (XHigh)', maxTokens: 1048576 },
+      'gemini-4-neon-medium': { displayName: 'Gemini Neon (Medium)', maxTokens: 1048576 },
+      'gemini-4-neon-low': { displayName: 'Gemini Neon (Low)', maxTokens: 1048576 },
+      'gemini-4-carbon-high': { displayName: 'Gemini Carbon (High)', maxTokens: 1048576 },
+      'gemini-4-carbon-medium': { displayName: 'Gemini Carbon (Medium)', maxTokens: 1048576 },
+      'gemini-4-carbon-low': { displayName: 'Gemini Carbon (Low)', maxTokens: 1048576 },
+      'gemini-helium-high': { displayName: 'Gemini Helium (High)', maxTokens: 1048576 },
+      'gemini-helium-xhigh': { displayName: 'Gemini Helium (XHigh)', maxTokens: 1048576 },
+      'gemini-helium-medium': { displayName: 'Gemini Helium (Medium)', maxTokens: 1048576 },
+      'gemini-helium-low': { displayName: 'Gemini Helium (Low)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-high': { displayName: 'Gemini Hydrogen (High)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-xhigh': { displayName: 'Gemini Hydrogen (XHigh)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-medium': { displayName: 'Gemini Hydrogen (Medium)', maxTokens: 1048576 },
+      'gemini-4-hydrogen-low': { displayName: 'Gemini Hydrogen (Low)', maxTokens: 1048576 },
+      'claude-opus-5-5-paygo-disabled': { displayName: 'Claude Opus 5.5', disabled: true, maxTokens: 1000000 },
+      'claude-sonnet-5-5-paygo-disabled': { displayName: 'Claude Sonnet 5.5', disabled: true, maxTokens: 1000000 },
+    },
+  }
+
+  const derived = deriveAccountModels(fetchAvailable, summaryGroups, 'ENTERPRISE')
+  assert.deepEqual(derived.models.map(m => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen'])
+  assert.deepEqual(derived.disabledModels, ['claude-opus-5-5', 'claude-sonnet-5-5'])
+  const slot = { disabledModels: derived.disabledModels, availableModels: derived.models }
+  assert.equal(slotDisablesModel(slot, 'claude-opus-5-5'), true)
+  assert.equal(slotDisablesModel(slot, 'claude-sonnet-5-5'), true)
+
+  const normalized = normalizeCloudCodeQuotaGroups(summaryGroups, derived.models, derived.rawModels, 'ENTERPRISE', derived.argonEligible)
+  assert.equal(normalized.groups.length, 2)
+  assert.equal(normalized.groups[0].kind, 'gemini')
+  assert.match(normalized.groups[0].description, /draws from your quota/)
+  assert.equal(normalized.groups[1].kind, 'claude')
+  assert.match(normalized.groups[1].description, /Not included in base quota/)
+
+  // CLI `agy usage --output-format json` also classifies `Third-Party Models` as kind `claude`.
+  const parsedCli = parseUsage(JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          { name: 'Gemini Models', description: 'Your Gemini usage draws from your quota.', buckets: [] },
+          { name: 'Third-Party Models', description: 'Not included in base quota.', buckets: [] },
+        ],
+      },
+    },
+  }))
+  assert.deepEqual(parsedCli.map(g => g.kind), ['gemini', 'claude'])
+
+  // Stale plan.json written by 0.4.7 (`PRO` + `Gemini Teams Premium`) automatically reconciles to `ENTERPRISE`.
+  const dir = mkdtempSync(join(tmpdir(), 'agy-plan-reconcile-'))
+  writeCachedPlan(dir, { subscriptionTier: 'PRO', subscriptionName: 'Gemini Teams Premium' })
+  assert.deepEqual(readCachedPlan(dir), {
+    subscriptionTier: 'ENTERPRISE',
+    subscriptionName: 'Gemini Teams Premium',
+  })
 })

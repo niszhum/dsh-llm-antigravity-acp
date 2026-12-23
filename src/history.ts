@@ -9,6 +9,7 @@
  */
 
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME } from './native-mirror.ts'
 
 /** Server name under which DSH tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
 export const MCP_SERVER_NAME = 'dsh'
@@ -470,14 +471,43 @@ export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: stri
   return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined
 }
 
+interface MirroredCallIndex {
+  readonly waitIds: ReadonlySet<string>
+  readonly toolIds: ReadonlySet<string>
+}
+
+function classifyMirroredToolCalls(messages: readonly RequestMessage[]): MirroredCallIndex {
+  const waitIds = new Set<string>()
+  const toolIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) {
+      if (block.type !== 'tool-call' || block.name !== NATIVE_MIRROR_TOOL_NAME) continue
+      const parsed = parseMirroredToolArguments(block.arguments)
+      if (parsed.tool === NATIVE_WAIT_TOOL_NAME) waitIds.add(block.id)
+      else toolIds.add(block.id)
+    }
+  }
+  return { waitIds, toolIds }
+}
+
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param preclassified - optional pre-scanned mirrored call IDs for single-message cold replay.
  * @returns transcript lines.
  */
-export function renderTranscript(messages: readonly RequestMessage[], cloak = false): string {
+export function renderTranscript(
+  messages: readonly RequestMessage[],
+  cloak = false,
+  preclassified?: MirroredCallIndex,
+): string {
   const lines: string[] = []
+  const localWaitIds = preclassified === undefined ? new Set<string>() : undefined
+  const localToolIds = preclassified === undefined ? new Set<string>() : undefined
+  const mirroredWaitIds: ReadonlySet<string> = preclassified?.waitIds ?? localWaitIds!
+  const mirroredToolIds: ReadonlySet<string> = preclassified?.toolIds ?? localToolIds!
   for (const message of messages) {
     switch (message.role) {
       case 'user':
@@ -488,12 +518,28 @@ export function renderTranscript(messages: readonly RequestMessage[], cloak = fa
         if (text.length > 0) lines.push(`<assistant>\n${text}\n</assistant>`)
         for (const block of message.content) {
           if (block.type === 'tool-call') {
+            if (block.name === NATIVE_MIRROR_TOOL_NAME) {
+              const parsed = parseMirroredToolArguments(block.arguments)
+              if (parsed.tool === NATIVE_WAIT_TOOL_NAME) {
+                localWaitIds?.add(block.id)
+              } else {
+                localToolIds?.add(block.id)
+                const detail = parsed.detail !== undefined && parsed.detail.length > 0 ? ` (${parsed.detail})` : ''
+                lines.push(`<native_tool id="${block.id}" name="${parsed.tool}">${detail}</native_tool>`)
+              }
+              continue
+            }
             lines.push(`<tool_call id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}">\n${block.arguments}\n</tool_call>`)
           }
         }
         break
       }
       case 'tool':
+        if (mirroredWaitIds.has(message.toolCallId)) break
+        if (mirroredToolIds.has(message.toolCallId)) {
+          lines.push(`<native_tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</native_tool_result>`)
+          break
+        }
         lines.push(`<tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</tool_result>`)
         break
       case 'developer': {
@@ -513,6 +559,18 @@ export function renderTranscript(messages: readonly RequestMessage[], cloak = fa
   return lines.join('\n\n')
 }
 
+function parseMirroredToolArguments(raw: string): { tool: string; detail?: string } {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const tool = typeof parsed.tool === 'string' && parsed.tool.trim().length > 0 ? parsed.tool.trim() : 'builtin'
+      const detail = typeof parsed.detail === 'string' && parsed.detail.trim().length > 0 ? parsed.detail.trim() : undefined
+      return detail !== undefined ? { tool, detail } : { tool }
+    }
+  } catch { /* ignore malformed historical args */ }
+  return { tool: 'builtin' }
+}
+
 function renderBlocks(content: readonly ContentBlock[]): string {
   const parts: string[] = []
   for (const block of content) {
@@ -527,10 +585,10 @@ function renderBlocks(content: readonly ContentBlock[]): string {
         parts.push(`[file ${block.attachment.attachmentId}]`)
         break
       case 'tool-addition':
-        parts.push(`[tool added: ${AGENT_TOOL_PREFIX}${block.toolName}]`)
+        if (block.toolName !== NATIVE_MIRROR_TOOL_NAME) parts.push(`[tool added: ${AGENT_TOOL_PREFIX}${block.toolName}]`)
         break
       case 'tool-removal':
-        parts.push(`[tool removed: ${AGENT_TOOL_PREFIX}${block.toolName}]`)
+        if (block.toolName !== NATIVE_MIRROR_TOOL_NAME) parts.push(`[tool removed: ${AGENT_TOOL_PREFIX}${block.toolName}]`)
         break
       default:
         break
@@ -590,7 +648,9 @@ export async function replayPrompt(
   maxHistoryBytes?: number,
   cloak = false,
 ): Promise<AcpPromptBlock[]> {
-  const inputBlocks: AcpPromptBlock[] = input.length > 0
+  // A registry-only tail describes tools already mounted on the new session.
+  // It is not a new user request: resume from the preceding tool results.
+  const inputBlocks: AcpPromptBlock[] = input.length > 0 && !input.every(isPureToolUpdateDeveloperMessage)
     ? await inputPrompt(input, resolveImage, { cloak })
     : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
   const blocks: AcpPromptBlock[] = []
@@ -653,17 +713,19 @@ async function resolveHistoryImages(
 }
 
 function historyTranscript(history: readonly RequestMessage[], budget: number, cloak = false): { text: string; kept: readonly RequestMessage[] } {
+  const mirrorIndex = classifyMirroredToolCalls(history)
   const parts: string[] = []
   let used = 0
   let dropped = 0
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index] as RequestMessage
-    const rendered = renderTranscript([message], cloak)
+    const rendered = renderTranscript([message], cloak, mirrorIndex)
+    if (rendered.length === 0) continue
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
       if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget, cloak)
+        const truncated = truncatedToolTranscript(message, budget, cloak, mirrorIndex)
         if (truncated !== undefined) {
           parts.unshift(truncated)
           dropped = index
@@ -684,12 +746,17 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   return { text, kept }
 }
 
-function truncatedToolTranscript(message: Extract<RequestMessage, { role: 'tool' }>, budget: number, cloak = false): string | undefined {
+function truncatedToolTranscript(
+  message: Extract<RequestMessage, { role: 'tool' }>,
+  budget: number,
+  cloak = false,
+  mirrorIndex?: MirroredCallIndex,
+): string | undefined {
   const marker = '\n[tool result truncated to fit the context replay budget]'
   let limit = budget - utf8Bytes(marker)
   for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
     const content: ContentBlock[] = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }]
-    const rendered = renderTranscript([{ ...message, content }], cloak)
+    const rendered = renderTranscript([{ ...message, content }], cloak, mirrorIndex)
     const bytes = utf8Bytes(rendered)
     if (bytes <= budget) return rendered
     limit -= bytes - budget

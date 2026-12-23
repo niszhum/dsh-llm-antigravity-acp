@@ -242,6 +242,10 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     if (typeof record.promptCloak !== 'boolean') throw new TypeError('Invalid antigravity promptCloak')
     out.promptCloak = record.promptCloak
   }
+  if (record.mirrorNativeSteps !== undefined) {
+    if (typeof record.mirrorNativeSteps !== 'boolean') throw new TypeError('Invalid antigravity mirrorNativeSteps')
+    out.mirrorNativeSteps = record.mirrorNativeSteps
+  }
   if (record.quotaSource !== undefined) {
     const source = asQuotaSource(record.quotaSource)
     if (source === undefined) throw new TypeError('Invalid antigravity quotaSource')
@@ -438,7 +442,7 @@ export class AntigravityRemote extends TypertRemoteService {
    */
   async warmup(request?: QuotaRequest): Promise<RuntimeStatus> {
     try {
-      await this.options.runtime.warmup(request?.accountId)
+      await this.options.runtime.warmup(request?.accountId, true)
     } catch (_warmupFailure) {
       // The failure is reported through the returned status.
     }

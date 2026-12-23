@@ -11,10 +11,13 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EngineMode } from './config.ts'
+import { syncOAuthToken } from './credential-files.ts'
+
+export { syncOAuthToken }
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'dsh-bridge'
@@ -24,7 +27,7 @@ export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 4, 12]
 export const DEFAULT_SEEDED_MODEL = 'Gemini 4 Hydrogen (High)'
 /** Default context-window label aligned with `~/.gemini/antigravity-cli/settings.json`. */
 export const DEFAULT_SEEDED_CONTEXT_WINDOW = '512K'
-/** Context window the official binary enforces without the unlock. */
+/** Conservative fallback for legacy or unrecognized CLIs, not a model capacity. */
 export const LOCKED_CONTEXT_WINDOW = 256_000
 /** Physical context window of the Gemini 4, Gemini 3.8, and Claude 5.5 families. */
 export const UNLOCKED_CONTEXT_WINDOW = 1_048_576
@@ -43,8 +46,8 @@ export type CommandRunner = (argv: readonly string[], timeoutMs: number, env?: N
 
 /** Result of the context-unlock check. */
 export interface UnlockState {
-  /** `unlocked`: all gates open; `locked`: gates closed; `unknown`: no script or the check failed. */
-  status: 'unlocked' | 'locked' | 'unknown'
+  /** Official ACP compaction support is not evidence of a legacy single-message unlock. */
+  status: 'official' | 'unlocked' | 'locked' | 'unknown'
   /** Whether this preflight applied the unlock. */
   applied: boolean
   /** Human-readable summary. */
@@ -158,24 +161,31 @@ export function resolvePythonArgv(options: ResolveBinaryOptions = {}): string[] 
   return ['python']
 }
 
-/**
- * Reject outdated official `agy` binaries that predate ACP multi-session support.
- * Non-semver diagnostic strings (`unknown`, test doubles) pass through.
- * @param version - version string from `readVersion`.
- * @param binary - resolved executable path.
- */
-export function assertSupportedAgyVersion(version: string, binary: string): void {
-  const match = /^(?:antigravity(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)\b/i.exec(version.trim())
-  if (match === null) return
+/** Unknown version strings never opt into a new command or block startup. */
+export function agyAtLeast(version: string | undefined, minimum: readonly [number, number, number]): boolean | undefined {
+  const match = /^(?:(?:antigravity(?:\s+cli)?|agy)\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\s|[+-]|$)/i.exec(version?.trim() ?? '')
+  if (!match) return undefined
   const major = Number(match[1])
   const minor = Number(match[2])
   const patch = Number(match[3])
-  const [minMajor, minMinor, minPatch] = MIN_AGY_VERSION
-  const supported = major > minMajor
+  const [minMajor, minMinor, minPatch] = minimum
+  return major > minMajor
     || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)))
-  if (!supported) {
+}
+
+/** Unlike print mode, the dedicated quota command never initiates interactive OAuth. */
+export function usageCommand(binary: string, version: string | undefined): string[] {
+  return agyAtLeast(version, [1, 5, 22])
+    ? [binary, 'usage', '--json']
+    : [binary, '-p', '/usage', '--output-format', 'json']
+}
+
+/** Single-process ACP gained the HTTP MCP transport used by both engines in 1.5.26. */
+export function assertSupportedAgyVersion(version: string, binary: string, platform: NodeJS.Platform = process.platform): void {
+  const minimum = platform === 'android' ? [1, 5, 26] as const : MIN_AGY_VERSION
+  if (agyAtLeast(version, minimum) === false) {
     throw new Error(
-      `antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= 1.5.0); run \`agy update\` to upgrade`,
+      `antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= ${minimum.join('.')}); run \`agy update\` to upgrade`,
     )
   }
 }
@@ -361,90 +371,6 @@ export function migrateLegacyHome(
 }
 
 /**
- * Seed or refresh the isolated `antigravity-oauth-token` file from the account's
- * CLI home (`<userHome>/.gemini/antigravity-cli` or `<userHome>/.gemini/antigravity`)
- * whenever the host uses file-backed token storage (Windows / headless Linux)
- * or the user signed in again from a terminal.
- * @param home - isolated `--gemini-dir` root.
- * @param userHome - user home owning the source token file.
- */
-export function syncOAuthToken(home: string, userHome: string = homedir(), mirrorToCli = false): void {
-  const appData = join(home, 'agy')
-  const dst = join(appData, 'antigravity-oauth-token')
-  const cliDir = join(userHome, '.gemini', 'antigravity-cli')
-  const cliTok = join(cliDir, 'antigravity-oauth-token')
-  const sources = [
-    cliTok,
-    join(userHome, '.gemini', 'antigravity', 'antigravity-oauth-token'),
-  ]
-  let newestSrc: { path: string; mtimeMs: number; atime: Date; mtime: Date } | undefined
-  for (const candidate of sources) {
-    try {
-      const st = statSync(candidate)
-      if (st.size > 0 && (newestSrc === undefined || st.mtimeMs > newestSrc.mtimeMs)) {
-        newestSrc = { path: candidate, mtimeMs: st.mtimeMs, atime: st.atime, mtime: st.mtime }
-      }
-    } catch (_missingSrc) {
-      // Source token file does not exist.
-    }
-  }
-  let dstStat: ReturnType<typeof statSync> | undefined
-  try {
-    const st = statSync(dst)
-    if (st.size > 0) dstStat = st
-  } catch (_missingDst) {
-    // Destination token file does not exist yet.
-  }
-  if (newestSrc !== undefined && (dstStat === undefined || newestSrc.mtimeMs > dstStat.mtimeMs)) {
-    mkdirSync(appData, { recursive: true })
-    copyFileSync(newestSrc.path, dst)
-    try {
-      chmodSync(dst, 0o600)
-    } catch (_advisoryMode) {
-      // Mode bits are advisory on Windows.
-    }
-    try {
-      utimesSync(dst, newestSrc.atime, newestSrc.mtime)
-    } catch (_advisoryTime) {
-      // Best-effort timestamp preservation.
-    }
-    try {
-      const st = statSync(dst)
-      if (st.size > 0) dstStat = st
-    } catch (_unreadableDst) {
-      // Ignore if unreadable immediately after write.
-    }
-  }
-  // On file-backed hosts (Windows / headless Linux), mirror a newer or pre-seeded
-  // `agy/antigravity-oauth-token` back to `<userHome>/.gemini/antigravity-cli`
-  // so `agy -p /usage` (which reads `%USERPROFILE%/.gemini/antigravity-cli`) stays
-  // aligned with `agy acp --gemini-dir <home> --app-data-dir agy`.
-  if (mirrorToCli && dstStat !== undefined && !sameResolvedPath(userHome, homedir())) {
-    let cliStat: ReturnType<typeof statSync> | undefined
-    try {
-      const st = statSync(cliTok)
-      if (st.size > 0) cliStat = st
-    } catch (_missingCli) {
-      // CLI token file does not exist yet.
-    }
-    if (cliStat === undefined || dstStat.mtimeMs > cliStat.mtimeMs) {
-      mkdirSync(cliDir, { recursive: true })
-      copyFileSync(dst, cliTok)
-      try {
-        chmodSync(cliTok, 0o600)
-      } catch (_advisoryMode) {
-        // Mode bits are advisory on Windows.
-      }
-      try {
-        utimesSync(cliTok, dstStat.atime, dstStat.mtime)
-      } catch (_advisoryTime) {
-        // Best-effort timestamp preservation.
-      }
-    }
-  }
-}
-
-/**
  * Ensure the `dsh-bridge` agent directory matches the active engine mode:
  * written when `engineMode` is `'bridge'`, and removed (along with its
  * `agy/plugin_data/dsh-bridge` state) when `'native'`.
@@ -488,12 +414,12 @@ export function syncBridgeAgent(home: string, engineMode: EngineMode): void {
  * @param engineMode - active ACP engine mode (`'native'` by default).
  * @returns the empty workspace directory used as every session's cwd.
  */
-export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native'): string {
+export function prepareHome(home: string, userHome: string = homedir(), engineMode: EngineMode = 'native', env?: NodeJS.ProcessEnv): string {
   syncBridgeAgent(home, engineMode)
   const appData = join(home, 'agy')
   mkdirSync(join(appData, 'conversations'), { recursive: true })
   mkdirSync(join(home, 'antigravity', 'conversations'), { recursive: true })
-  syncOAuthToken(home, userHome)
+  syncOAuthToken(home, userHome, false, env)
   const hostUseAiCredits = readHostUseAiCredits(userHome)
   seedHostAiCreditsConfig(join(home, 'config', 'config.json'), hostUseAiCredits)
   seedCliSettingsFile(join(appData, 'settings.json'), userHome, hostUseAiCredits)

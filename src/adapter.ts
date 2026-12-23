@@ -12,8 +12,8 @@ import type {
 import { EFFORT_NAMES, nearestEffort } from './catalog.ts'
 import type { AntigravityRuntime } from './runtime.ts'
 
-/** Degraded-route failures are re-asked by the harness retry layer with the identical request. */
-const RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'DEGRADED_ROUTE']
+/** Only a guarded session rebuild is retryable; an ordinary INVALID_REQUEST is not. */
+const RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'DEGRADED_ROUTE', 'ACP_SESSION_REBUILD']
 
 const ANTIGRAVITY_RETRY_POLICY: ResolvedRetryPolicy = resolveRetryPolicy({
   mode: 'normal',
@@ -59,11 +59,13 @@ export class AntigravityAdapter extends LlmAdapter {
     })))
   }
 
-  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    // The host snapshots the capacity before stream() starts, including on a cold boot.
+    await this.runtime.prepareContext()
     const entry = this.runtime.catalog.find(model)
     const efforts = this.runtime.catalog.effortsFor(model)
     const defaultEffort = efforts.length > 0 ? nearestEffort(this.runtime.defaultEffort(), efforts) : undefined
-    return Promise.resolve({
+    return {
       provider,
       id: model,
       name: this.runtime.modelDisplayName?.(model, entry?.name ?? model) ?? entry?.name ?? model,
@@ -79,7 +81,7 @@ export class AntigravityAdapter extends LlmAdapter {
       } : {},
       systemPromptUpdate: 'in-history',
       toolUpdate: 'in-history',
-    })
+    }
   }
 
   // 旧会话的附件记录可能缺 bytes/width/height；基类默认直接用 image.bytes，缺值会让校验失败。

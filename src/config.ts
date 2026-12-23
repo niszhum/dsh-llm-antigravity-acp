@@ -75,8 +75,7 @@ export type EngineMode = typeof ENGINE_MODES[number]
 
 /**
  * How plan quota and account metadata are queried:
- * - `cli`: run `agy -p /usage --output-format json` only, without reading or
- *   replaying OAuth tokens outside the official CLI.
+ * - `cli`: ask the official CLI for usage (`agy usage --json` since 1.5.22).
  * - `cloudcode`: read stored OAuth tokens directly against Cloud Code PA
  *   (`loadCodeAssist`, `retrieveUserQuotaSummary`, `fetchAvailableModels`).
  */
@@ -115,11 +114,11 @@ export interface Config {
    * advertises. Empty offers every advertised family.
    */
   visibleModels: string[]
-  /** Declared context window in tokens; 0 selects 1,048,576 for an unlocked binary and 256,000 otherwise. */
+  /** 0 = auto: official ACP target (normally 512K), verified legacy 1M or conservative 256K. */
   contextWindow: Volatile<number>
   /** Effort applied when a request carries none. */
   defaultEffort: Volatile<Effort>
-  /** Check the binary with the local context-unlock script before starting ACP, and apply it when needed. */
+  /** Legacy CLI only. agy >= 1.5.32 uses official ACP compaction instead of the local script. */
   autoPatch: boolean
   /** Context-unlock script; empty uses `~/.gemini/antigravity/tools/agy-patch.py`. */
   patchScript: string
@@ -143,7 +142,7 @@ export interface Config {
   longDecodeContinuations: Volatile<number>
   /** Start the ACP process and read the model catalog at plugin load. */
   warmup: boolean
-  /** Minimum interval between quota refreshes through `agy -p /usage`. */
+  /** Minimum interval between CLI quota refreshes. */
   quotaTtlMs: number
   /** Intervention level of the Gemini 4 flagship (Hydrogen / Neon / Carbon / Argon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
   degradeAction: Volatile<DegradeAction>
@@ -157,6 +156,11 @@ export interface Config {
   quotaSource: Volatile<QuotaSource>
   /** Proactive account rotation threshold in percent `0..50`; `0` switches only on hard 0% exhaustion or quota error. */
   quotaSwitchThreshold: Volatile<number>
+  /**
+   * Mirror `agy` native built-in tools and background-subagent quiet waits as
+   * independent DSH steps via the scoped `agy_native` tool in `native` mode.
+   */
+  mirrorNativeSteps: Volatile<boolean>
 }
 
 function maybeVolatile<T>(schema: T): T {
@@ -211,6 +215,7 @@ export const Config: z<Config> = z.object({
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
+  mirrorNativeSteps: maybeVolatile(z.boolean().default(true)),
   // The published schemastery declarations type `.volatile()` fields as plain values.
 }) as unknown as z<Config>
 

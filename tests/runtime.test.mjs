@@ -9,8 +9,10 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
+import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, mapError, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
+import { JsonRpcRemoteError } from '../lib/jsonrpc.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
+import { COMPACT_ENV, ContextProbe, compactTokens, officialWindow, supportsAcpCompact } from '../lib/context-window.js'
 import { Config } from '../lib/config.js'
 import { ModelCatalog } from '../lib/catalog.js'
 import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
@@ -18,7 +20,7 @@ import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES, replayPrompt } fr
 import { McpBridge } from '../lib/mcp-bridge.js'
 import { assertSupportedAgyVersion, checkUnlock, prepareHome, reapOrphanAntigravityProcesses, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
 import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
-import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
+import { answerPermission, nativeReplayRisk, recordReportedToolCall } from '../lib/tool-bridge.js'
 import {
   decodeGenMetadata, decodeStepMetadata,
   evaluateDegradeFingerprint, sessionDbPath,
@@ -44,7 +46,8 @@ function makeRuntime(extra = {}) {
   }
   const runtime = new AntigravityRuntime({
     config,
-    spawnAcp: (argv, cwd) => {
+    spawnAcp: (argv, cwd, env) => {
+      extra.onSpawnEnv?.(env)
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_INIT: initLog, FAKE_AGY_MCP: mcpLog, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] })
       let stderr = ''
       child.stderr.on('data', d => { stderr += d })
@@ -103,8 +106,18 @@ test('single turn streams reasoning, text, exact usage, and the selected model a
   assert.doesNotMatch(prompts()[0].system, /DeepSeek Harness/)
 })
 
+async function verifiedRuntime(config, onModelsChanged = () => {}) {
+  const fixture = makeRuntime({ config: { ...config, patchScript: fake }, host: {
+    onModelsChanged,
+    runCommand: async argv => ({ code: 0, stderr: '', stdout: argv.includes('--version') ? '1.5.21'
+      : argv.includes('--dry-run') ? 'all gates already unlocked' : '{}' }),
+  } })
+  await fixture.runtime.ensureReady()
+  return fixture
+}
+
 test('resolveModel declares the context window, three efforts, and in-history system updates', async () => {
-  const { adapter } = makeRuntime({ config: { contextWindow: 1_048_576, defaultEffort: 'medium' } })
+  const { adapter } = await verifiedRuntime({ contextWindow: 1_048_576, defaultEffort: 'medium' })
   const info = await adapter.resolveModel('antigravity', 'gemini-4-argon')
   assert.equal(info.context.contextWindow, 1_048_576)
   assert.equal(info.defaultMaxTokens, undefined)
@@ -112,7 +125,7 @@ test('resolveModel declares the context window, three efforts, and in-history sy
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -270,8 +283,13 @@ test('cancellation aborts the step and the next turn rebuilds', async () => {
   const { adapter, prompts } = makeRuntime()
   const controller = new AbortController()
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S7' }
-  setTimeout(() => controller.abort(), 150)
-  const chunks = await collect(adapter.stream({ ...base, signal: controller.signal, messages: [sys, user('u1', 'SLEEP 2000')] }))
+  // Abort a prompt already in flight, independently of cold-start latency.
+  const chunks = []
+  for await (const chunk of adapter.stream({ ...base, signal: controller.signal, messages: [sys, user('u1', 'SLEEP 2000')] })) {
+    chunks.push(chunk)
+    if (chunk.type === 'reasoning-delta') controller.abort()
+  }
+  assert.equal(prompts().length, 1)
   assert.equal(finishOf(chunks).reason.kind, 'aborted')
   await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'SLEEP 2000'), assistant('a1', [{ type: 'text', text: 'partial' }]), user('u2', 'again')] }))
   const rebuilt = prompts().at(-1)
@@ -363,6 +381,120 @@ test('classifyAgentNotice intercepts terminal RESOURCE_EXHAUSTED 429 notices wit
     classifyAgentNotice('RESOURCE_EXHAUSTED means the quota is gone.'),
     { kind: 'emit' },
   )
+})
+
+const invalidArgument = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.'
+const invalidFrame = `\n⚠ ${invalidArgument}\n`
+
+test('agy 400 notices survive chunk splits without treating explanations as failures', () => {
+  for (const prefix of ['⚠ ', '⚠️ Error: ']) {
+    const line = prefix + invalidArgument
+    for (let i = 1; i < line.length; i++) {
+      assert.deepEqual(classifyAgentNotice(line.slice(0, i)), { kind: 'hold' }, line.slice(0, i))
+    }
+    for (const result of [classifyAgentNotice(`${line}\n`), classifyAgentNotice(line, true)]) {
+      assert.deepEqual(result, { kind: 'error', code: 'INVALID_REQUEST', message: invalidArgument })
+    }
+  }
+  for (const prose of [`The error was ${invalidArgument}`, `⚠ INVALID_ARGUMENT means bad input`, `${invalidArgument} Check your request.`, `${invalidFrame}Example only.`]) {
+    assert.deepEqual(classifyAgentNotice(prose, true), { kind: 'emit' })
+  }
+  for (const error of [new Error(`transport error (InvalidArgument, HTTP 400): ${invalidArgument}`),
+    new JsonRpcRemoteError('session/prompt', { code: -32000, message: 'INVALID_ARGUMENT (code 400): bad quota context' })]) {
+    assert.equal(mapError(error).code, 'INVALID_REQUEST')
+  }
+})
+
+test('agy 400 after four lazy tool groups: retry with the completed results and expanded tool set, not the broken session', async () => {
+  const groups = ['chats', 'status', 'topics', 'links']
+  const discovery = groups.reduceRight((afterTool, group) => ({
+    tool: { name: 'tool_list', args: { group }, lazy: true }, text: '', afterTool,
+  }), { thought: 'planning', chunks: ['\n', '⚠', ' INVAL', 'ID_ARGUMENT (code 400): Request contains an invalid argument.', '\n'] })
+  discovery.builtin = { name: 'read_file', kind: 'read' }
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' }, env: {
+    FAKE_AGY_EXTRA_MODELS: 'gemini-4-neon', FAKE_AGY_EFFORTS: 'high,xhigh',
+    FAKE_AGY_PLAN: JSON.stringify([discovery, { text: 'recovered' }]),
+  } })
+  const messages = [sys, user('u1', 'lookup')]
+  const tools = [{ ...read, name: 'tool_list' }, ...groups.map(name => ({ ...read, name, deferLoading: true }))]
+  const options = { provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'discovery-400', tools, messages }
+  for (const group of groups) {
+    const chunks = await collect(adapter.stream(options))
+    const [call] = callsOf(chunks)
+    assert.equal(call?.name, 'tool_list')
+    assert.equal(JSON.parse(call.arguments).group, group)
+    messages.push(assistantFrom(`a-${group}`, chunks), tool(`t-${group}`, call.id, `loaded-${group}`),
+      { id: `d-${group}`, role: 'developer', content: [{ type: 'tool-addition', toolName: group }], source: { kind: 'tool-registry' } })
+  }
+  const leaked = []
+  await assert.rejects(async () => {
+    for await (const c of adapter.stream(options)) leaked.push(c)
+  }, { code: 'ACP_SESSION_REBUILD' })
+  assert.ok(adapter.providerRetryPolicy().retryableCodes.includes('ACP_SESSION_REBUILD'))
+  assert.equal(textOf(leaked), '')
+  assert.equal(leaked.some(c => c.type === 'finish'), false)
+  const recovered = await collect(adapter.stream(options))
+  assert.equal(textOf(recovered), 'recovered')
+  assert.equal(callsOf(recovered).length, 0)
+  assert.equal(prompts().length, 2)
+  const [first, retry] = prompts()
+  assert.notEqual(retry.session, first.session)
+  for (const group of groups) {
+    assert.ok(!first.tools.includes(group) && retry.tools.includes(group))
+    assert.equal(retry.text.split(`loaded-${group}`).length, 2)
+  }
+  assert.doesNotMatch(retry.text, /INVALID_ARGUMENT/)
+  assert.ok(retry.text.endsWith(EMPTY_INPUT_CONTINUATION))
+})
+
+test('agy 400 does not blindly retry plain requests, prior commands, or repeated discovery failures', async () => {
+  const discovery = { tool: { name: 'tool_list' }, text: invalidFrame }
+  const plan = [{ text: invalidFrame }, { ...discovery, builtin: { name: 'run_command', kind: 'execute' } }, discovery, discovery]
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' }, env: { FAKE_AGY_PLAN: JSON.stringify(plan) } })
+  const messages = [sys, user('u1', 'hello')]
+  const tools = [{ ...read, name: 'tool_list' }]
+  const opts = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'bounded-400', messages, tools }
+  assert.ok(!adapter.providerRetryPolicy().retryableCodes.includes('INVALID_REQUEST'))
+  await assert.rejects(collect(adapter.stream(opts)), { code: 'INVALID_REQUEST' })
+  for (const [i, code] of ['NATIVE_ACTION_UNCERTAIN', 'ACP_SESSION_REBUILD', 'INVALID_REQUEST'].entries()) {
+    if (i === 1) messages.push(user('u2', 'new request'))
+    const chunks = await collect(adapter.stream(opts))
+    const [call] = callsOf(chunks)
+    messages.push(assistantFrom(`a${i}`, chunks), tool(`result${i}`, call.id, 'loaded'))
+    tools.push({ ...read, name: `added${i}` })
+    await assert.rejects(collect(adapter.stream(opts)), { code })
+  }
+  assert.equal(prompts().length, 4)
+})
+
+test('agy 400 only rebuilds on generic failure after successful tool discovery, with no partial answer', async () => {
+  const cases = [
+    { name: 'send' }, { name: 'tool_list', isError: true }, { name: 'tool_list', unchanged: true },
+    { name: 'tool_list', chunks: ['partial answer', invalidFrame] },
+    { name: 'tool_list', chunks: ['⚠ INVALID_ARGUMENT (code 400): invalid quota field.\n'] },
+  ]
+  const plan = cases.map(({ name, chunks }) => ({ tool: { name }, text: '', afterTool: { chunks: chunks ?? [invalidFrame] } }))
+  const { adapter, prompts } = makeRuntime({ env: { FAKE_AGY_PLAN: JSON.stringify(plan) } })
+  for (const [i, { name, isError, unchanged }] of cases.entries()) {
+    const tools = [{ ...read, name }]
+    const messages = [sys, user(`u${i}`, 'test')]
+    const opts = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: `no-replay-${i}`, messages, tools }
+    const chunks = await collect(adapter.stream(opts))
+    const [call] = callsOf(chunks)
+    messages.push(assistantFrom(`a${i}`, chunks), tool(`t${i}`, call.id, 'result', isError))
+    if (!unchanged) tools.push({ ...read, name: `new${i}` })
+    await assert.rejects(collect(adapter.stream(opts)), { code: 'INVALID_REQUEST' })
+  }
+  assert.equal(prompts().length, cases.length)
+})
+
+test('agy 400 lazy MCP discovery exception is not granted to other servers, actions or display titles', () => {
+  const wrapper = { kind: 'execute', name: 'call_mcp_tool', rawInput: { ServerName: 'dsh', ToolName: 'tool_list', Arguments: {} } }
+  assert.equal(nativeReplayRisk(wrapper), false)
+  for (const other of [{ conflict: true }, { name: 'run_command' }, { name: undefined, title: 'MCP Tool tool_list' },
+    { rawInput: { ServerName: 'other', ToolName: 'tool_list' } }, { rawInput: { ServerName: 'dsh', ToolName: 'send' } }]) {
+    assert.equal(nativeReplayRisk({ ...wrapper, ...other }), true)
+  }
 })
 
 test('agy network-issue text warnings fail as retryable TRANSPORT with zero leaked text and rebuild cleanly on retry', async () => {
@@ -543,7 +675,8 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
 
 test('live configure updates context window, default effort, and long-decode continuations immediately', async () => {
   let notified = 0
-  const { adapter, runtime } = makeRuntime({ host: { onModelsChanged: () => { notified++ } } })
+  const { adapter, runtime } = await verifiedRuntime({}, () => { notified++ })
+  notified = 0
   const updated = runtime.configure({ contextWindow: 900_000, defaultEffort: 'low', longDecodeContinuations: 8 })
   assert.equal(updated.contextWindow, 900_000)
   assert.equal(updated.configuredContextWindow, 900_000)
@@ -564,6 +697,94 @@ test('the ACP client identifies as the official Antigravity client with the agy 
   assert.ok(flag > 0, `agy acp argv carries the user-agent override: ${JSON.stringify(argv)}`)
   assert.equal(argv[flag + 1], 'antigravity')
   assert.equal(argv[0], 'acp')
+  assert.equal(argv.includes('--process-per-session'), process.platform !== 'android')
+})
+
+test('#26: Windows machine identity and quota come from agy without a plaintext export', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  const { HOME, USERPROFILE } = process.env
+  const isolated = mkdtempSync(join(tmpdir(), 'agy-test-wincred-'))
+  process.env.HOME = process.env.USERPROFILE = isolated
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  try {
+    let signedIn = true
+    const calls = []
+    const { runtime, home } = makeRuntime({ host: {
+      runCommand: async argv => {
+        calls.push(argv.slice(1))
+        if (argv[1] === '--version') return { code: 0, stdout: '1.6.0', stderr: '' }
+        if (argv[1] === 'login') return { code: 0, stdout: 'Signed in as local@example.test (Google OAuth).', stderr: '' }
+        if (argv[1] === 'usage') return signedIn
+          ? { code: 0, stdout: JSON.stringify({ command: { data: { groups: [] } } }), stderr: '' }
+          : { code: 1, stdout: '', stderr: 'Error: Please sign in to view account usage.' }
+        throw new Error('unexpected command')
+      },
+    } })
+    await runtime.refreshAccountEmails()
+    assert.equal(runtime.accounts()[0].homeDir, isolated)
+    assert.equal(runtime.accounts()[0].email, 'local@example.test')
+    assert.equal((await runtime.quotaFor('default', true)).status, 'ok')
+    signedIn = false
+    assert.equal((await runtime.quotaFor('default', true)).notSignedIn, true)
+    assert.equal(runtime.accounts()[0].email, undefined)
+    assert.equal(existsSync(join(home, 'agy', 'antigravity-oauth-token')), false)
+    assert.ok(calls.some(args => args.join(' ') === 'login --status'))
+    assert.deepEqual(calls.filter(args => args[0] !== '--version' && args[0] !== 'login'), [['usage', '--json'], ['usage', '--json']])
+    await runtime.dispose()
+  } finally {
+    Object.defineProperty(process, 'platform', original)
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME
+    if (USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = USERPROFILE
+  }
+})
+
+test('#27: Termux runs concurrent sessions over single-process ACP in both engines', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'android' })
+  try {
+    for (const engineMode of ['native', 'bridge']) {
+      const root = mkdtempSync(join(tmpdir(), 'agy-termux-'))
+      const argvLog = join(root, 'argv.jsonl')
+      const { adapter, mcps } = makeRuntime({
+        config: { engineMode, accounts: [{ id: 'android', displayName: '', home: root, enabled: true, env: {}, visibleModels: [], contextWindow: 0 }] },
+        env: { FAKE_AGY_ARGV: argvLog },
+        onSpawnEnv: env => assert.equal(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1'),
+        host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.5.30' : '{}', stderr: '' }) },
+      })
+      const replies = await Promise.all(['first', 'second'].map(sessionId => collect(adapter.stream({
+        provider: 'antigravity', model: 'gemini-4-argon', sessionId, messages: [sys, user('u1', sessionId)],
+      }))))
+      assert.ok(replies.every(chunks => finishOf(chunks).reason.kind === 'stop'))
+      const argv = JSON.parse(readFileSync(argvLog, 'utf8').trim())
+      assert.equal(argv.includes('--process-per-session'), false)
+      assert.equal(argv.includes('--agent'), engineMode === 'bridge')
+      assert.equal(new Set(mcps().map(entry => entry.session)).size, 2)
+    }
+  } finally { Object.defineProperty(process, 'platform', original) }
+})
+
+test('#27: idle Android front reopens on unified login but not an ordinary refresh', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'android' })
+  try {
+    const root = mkdtempSync(join(tmpdir(), 'agy-termux-relogin-'))
+    const { runtime } = makeRuntime({
+      config: { accounts: [{ id: 'android', displayName: '', home: root, enabled: true, env: {}, visibleModels: [], contextWindow: 0 }] },
+      host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    })
+    const before = await runtime.ensureReady('android')
+    const dir = join(root, 'home', '.gemini', 'antigravity-cli')
+    mkdirSync(dir, { recursive: true })
+    const token = join(dir, 'antigravity-oauth-token-unified')
+    writeFileSync(token, JSON.stringify({ id_token_email: 'fresh@example.test' }))
+    writeFileSync(`${token}-session`, '')
+    const active = await runtime.ensureReady('android')
+    assert.notEqual(before, active)
+    assert.ok(existsSync(join(root, 'gemini', 'agy', 'antigravity-oauth-token-unified-session')))
+    writeFileSync(token, JSON.stringify({ id_token_email: 'fresh@example.test', token: { access_token: 'updated' } }))
+    assert.equal(await runtime.ensureReady('android'), active)
+    await runtime.dispose()
+  } finally { Object.defineProperty(process, 'platform', original) }
 })
 
 test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
@@ -575,7 +796,10 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed, ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  const helium = await adapter.resolveModel('antigravity', 'gemini-helium')
+  assert.equal(helium.name, 'Gemini Helium')
+  assert.deepEqual(helium.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   const hydrogen = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
   assert.deepEqual(hydrogen.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   assert.equal(hydrogen.context.contextWindow, 256_000)
@@ -1496,16 +1720,17 @@ test('live configure keeps the machine account row and its system flag', () => {
   assert.deepEqual(removed.accounts.map(row => row.id), ['work'])
 })
 
-test('the context window is a global default narrowed by every account that can serve the model', () => {
-  const { runtime } = makeRuntime({ config: { contextWindow: 900_000 } })
-  const windows = () => runtime.contextWindowFor('gpt-oss-120b-medium')
+test('the context window is a global default narrowed by every account that can serve the model', async () => {
+  const { runtime } = await verifiedRuntime({ contextWindow: 900_000 })
+  const windows = () => runtime.contextWindowFor('gemini-4-carbon')
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131_072, 'even explicit overrides respect smaller model ceilings')
   assert.equal(windows(), 900_000, 'the global default applies while every account follows it')
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000 })] })
   assert.equal(windows(), 512_000)
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 1_048_576 })] })
   assert.equal(windows(), 900_000, 'an account can narrow the global window, never widen it')
   runtime.configure({ contextWindow: 0, accounts: [runtimeAccount('default', { system: true })] })
-  assert.equal(windows(), 131_072, 'with no global override GPT-OSS keeps its own window')
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131_072, 'with no global override GPT-OSS keeps its own window')
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 100_000 })] })
   assert.equal(windows(), 100_000)
   runtime.configure({
@@ -1513,53 +1738,28 @@ test('the context window is a global default narrowed by every account that can 
     accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000, visibleModels: ['claude-opus-5-5'] })],
   })
   assert.equal(runtime.servesModel('default', 'gpt-oss-120b-medium'), false, 'an account visibleModels list still narrows on its own')
+  assert.equal(runtime.servesModel('default', 'gemini-4-carbon'), false)
   assert.equal(windows(), 900_000, 'an account that cannot serve the model never narrows its window')
 })
 
-test('configured contextWindow > 256K survives an unknown unlock, caps at 256K only when the binary reports locked, and keeps 900K when unlocked', async () => {
-  // Unknown (no unlock script) is not evidence of a locked binary: honour what the operator set.
-  const unknownWarnings = []
-  const unknownRuntime = makeRuntime({
-    config: { contextWindow: 512_000 },
-    host: { log: { info: () => undefined, warn: msg => { unknownWarnings.push(msg) } } },
-  })
-  await collect(unknownRuntime.adapter.stream({
-    provider: 'antigravity',
-    model: 'gemini-4-argon',
-    sessionId: 'S-keep-unknown',
-    messages: [sys, user('u1', 'hi')],
-  }))
-  assert.equal(unknownRuntime.runtime.status().unlock?.status, 'unknown')
-  assert.equal(unknownRuntime.runtime.status().configuredContextWindow, 512_000)
-  assert.equal(unknownRuntime.runtime.contextWindow(), 512_000, 'an inconclusive unlock check never shrinks an explicit configured window')
-  assert.equal(unknownRuntime.runtime.contextWindowFor('gemini-4-argon'), 512_000)
-  assert.equal(unknownWarnings.some(w => /capped at 256000/.test(w)), false)
-
-  const lockedRoot = mkdtempSync(join(tmpdir(), 'agy-locked-win-'))
-  const lockedScript = join(lockedRoot, 'agy-patch.py')
-  writeFileSync(lockedScript, 'print("dry run complete")\n')
+test('configured contextWindow > 256K caps at 256K when preflight reports unknown/locked and keeps 900K when unlocked', async () => {
   const lockedWarnings = []
   const lockedRuntime = makeRuntime({
-    config: { contextWindow: 900_000, autoPatch: false, patchScript: lockedScript },
-    host: {
-      log: { info: () => undefined, warn: msg => { lockedWarnings.push(msg) } },
-      runCommand: async (argv) => {
-        if (argv.includes('--version')) return { code: 0, stdout: 'fake-agy 1.5.28', stderr: '' }
-        if (argv.includes('--dry-run')) return { code: 0, stdout: 'dry run complete\n', stderr: '' }
-        return { code: 0, stdout: '{}', stderr: '' }
-      },
-    },
+    config: { contextWindow: 900_000 },
+    host: { log: { info: () => undefined, warn: msg => { lockedWarnings.push(msg) } } },
   })
-  assert.equal(lockedRuntime.runtime.contextWindow(), 900_000, 'before preflight, configured window stays visible')
+  assert.equal(lockedRuntime.runtime.status().configuredContextWindow, 900_000)
+  assert.equal(lockedRuntime.runtime.status().contextSource, 'pending')
+  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'never advertise unverified capacity even during cold start')
   await collect(lockedRuntime.adapter.stream({
     provider: 'antigravity',
     model: 'gemini-4-argon',
     sessionId: 'S-cap-locked',
     messages: [sys, user('u1', 'hi')],
   }))
-  assert.equal(lockedRuntime.runtime.status().unlock?.status, 'locked')
+  assert.equal(lockedRuntime.runtime.status().unlock?.status, 'unknown')
   assert.equal(lockedRuntime.runtime.status().configuredContextWindow, 900_000)
-  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'a binary that reports its gates closed cannot exceed its own 256K ceiling')
+  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'unverified unlock caps effective contextWindow at 256K')
   assert.equal(lockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 256_000)
   assert.ok(lockedWarnings.some(w => /contextWindow 900000 capped at 256000/.test(w)))
 
@@ -1585,6 +1785,145 @@ test('configured contextWindow > 256K survives an unknown unlock, caps at 256K o
   assert.equal(unlockedRuntime.runtime.status().unlock?.status, 'unlocked')
   assert.equal(unlockedRuntime.runtime.contextWindow(), 900_000, 'verified unlock preserves configured 900K')
   assert.equal(unlockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 900_000)
+})
+
+test('official context starts at ACP 1.5.32 and validates decimal K/M and relative overrides', () => {
+  for (const v of ['1.5.31', '1.4.99', 'unknown', 'not 1.6.0']) assert.equal(supportsAcpCompact(v), false)
+  for (const v of ['1.5.32', 'Antigravity CLI v1.5.33', 'agy 1.6.0', '1.10.0', '2.0.0']) assert.ok(supportsAcpCompact(v))
+  assert.equal(officialWindow(0), 512000)
+  assert.equal(officialWindow(900000), 786432)
+  assert.equal(officialWindow(0, '950K'), 786432)
+  assert.equal(officialWindow(0, '0.5M'), 500000)
+  assert.equal(officialWindow(750000, '350000'), 350000)
+  assert.equal(officialWindow(0, '40K'), 40000)
+  assert.equal(officialWindow(750000, '50%', 400000), 200000)
+  for (const v of ['1.2.3', '-1', '101%', '', '0', '1e6', 'foo']) assert.equal(compactTokens(v), undefined)
+})
+
+test('preflight shares probes, rechecks CLI and script replacement, and refreshes a cached result', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-context-'))
+  const command = join(home, 'cli'), patchScript = join(home, 'check')
+  writeFileSync(command, 'old')
+  let version = '1.5.21', reads = 0, checks = 0
+  const probe = new ContextProbe({ command, patchScript, autoPatch: false }, async argv => {
+    if (argv.includes('--version')) { reads++; return { code: 0, stdout: version, stderr: '' } }
+    assert.ok(argv.includes('--dry-run'))
+    checks++
+    return { code: 0, stdout: 'all gates already unlocked', stderr: '' }
+  })
+  const [, first, second] = await Promise.all([probe.inspect('metadata'), probe.inspect('start'), probe.inspect('start')])
+  assert.equal(first.unlock.status, 'unknown')
+  assert.equal(first, second)
+  assert.equal(reads, 1)
+  writeFileSync(patchScript, 'stub')
+  assert.equal((await probe.inspect('start')).unlock.status, 'unlocked')
+  version = '1.5.32'
+  writeFileSync(command, 'replacement')
+  assert.equal((await probe.inspect('metadata')).unlock.status, 'official')
+  version = '1.6.0'
+  assert.equal((await probe.inspect('refresh')).version, version)
+  assert.equal(checks, 1, 'official path never runs a legacy script')
+})
+
+test('cold metadata rechecks transient version errors and recognizes already verified legacy CLIs read-only', async () => {
+  const config = { command: fake, patchScript: fake, autoPatch: true }
+  const { promise, resolve } = Promise.withResolvers()
+  let calls = 0
+  const probe = new ContextProbe(config, async argv => {
+    assert.ok(argv.includes('--version'))
+    if (++calls === 1) throw new Error('transient version lookup failure')
+    if (calls === 2) await promise
+    return { code: 0, stderr: '', stdout: calls === 2 ? '1.5.32' : '1.6.0' }
+  })
+  assert.equal((await probe.inspect('metadata')).unlock.status, 'unknown')
+  const start = probe.inspect('start')
+  const refresh = probe.inspect('refresh')
+  resolve()
+  assert.equal((await start).unlock.status, 'official')
+  assert.equal((await refresh).version, '1.6.0')
+  assert.equal(calls, 3)
+  const legacy = new ContextProbe(config, async argv => {
+    assert.ok(argv.includes('--version') || argv.includes('--dry-run'))
+    return { code: 0, stdout: argv.includes('--version') ? '1.5.21' : 'all gates already unlocked', stderr: '' }
+  })
+  assert.equal((await legacy.inspect('metadata')).unlock.status, 'unlocked')
+})
+
+test('#23: Carbon on agy 1.5.32 uses the official window on the first request, including across live changes', async () => {
+  const launches = [], commands = []
+  const { adapter, runtime, prompts } = makeRuntime({
+    config: { autoPatch: true, patchScript: fake },
+    env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-carbon,gemini-helium', FAKE_AGY_EFFORTS: 'low,medium,high,xhigh' },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+    host: { runCommand: async argv => {
+      commands.push(argv)
+      return { code: 0, stdout: argv.includes('--version') ? '1.5.32' : '{}', stderr: '' }
+    } },
+  })
+  const carbon = 'gemini-4-carbon'
+  const info = await adapter.resolveModel('antigravity', carbon)
+  assert.equal(info.context.contextWindow, 512000)
+  assert.equal(launches.length, 0)
+  assert.equal(runtime.status().contextSource, 'official')
+  assert.equal(runtime.status().contextWindows[carbon], 512000)
+  const request = { provider: 'antigravity', model: carbon, sessionId: 'window', messages: [sys, user('u', 'hello')] }
+  await collect(adapter.stream(request))
+  assert.deepEqual(launches, ['512000'])
+  const windows = runtime.configure({ contextWindow: 750000 }).contextWindows
+  assert.equal(windows[carbon], 750000)
+  assert.equal(windows['gemini-helium'], 512000)
+  assert.equal(runtime.status().contextLimits['gemini-helium'], 'model')
+  await collect(adapter.stream({ ...request, sessionId: 'helium', model: 'gemini-helium', reasoningEffort: 'xhigh' }))
+  assert.deepEqual(launches, ['512000', '750000'])
+  assert.equal(prompts().at(-1).model, 'gemini-helium')
+  assert.match(prompts().at(-1).level, /xhigh/)
+  assert.equal(runtime.configure({ contextWindow: 900000 }).contextWindows[carbon], 786432)
+  assert.equal(runtime.status().configuredContextWindow, 900000)
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131072)
+  assert.ok(!commands.some(argv => argv.includes('--dry-run') || argv.includes('--in-place')))
+  assert.equal(commands.filter(argv => argv.includes('--version')).length, 1)
+})
+
+test('changing a window while a tool is parked never drops its result or inflates the live window', async () => {
+  const launches = []
+  const { runtime, adapter } = makeRuntime({
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'context-parked', tools: [bash] }
+  const messages = [sys, user('u1', 'CALL bash {"command":"ls"}')]
+  const start = await collect(adapter.stream({ ...base, messages }))
+  const [call] = callsOf(start)
+  assert.equal(runtime.configure({ contextWindow: 750000 }).contextWindows[base.model], 512000)
+  assert.equal(runtime.status().contextLimits[base.model], 'busy')
+  runtime.configure({ accounts: [runtimeAccount('default', { system: true, env: { [COMPACT_ENV]: '700K' } })] })
+  messages.push(assistantFrom('a1', start), tool('t1', call.id, 'done'))
+  const resumed = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(textOf(resumed), 'RESULT(bash)=done')
+  assert.deepEqual(launches, ['512000'])
+  messages.push(assistantFrom('a2', resumed), user('u2', 'continue'))
+  const next = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(finishOf(next).reason.kind, 'stop')
+  assert.deepEqual(launches, ['512000', '700000'])
+})
+
+test('model inventory, account cap and precise environment override can all narrow 1.6.0', async () => {
+  const launches = []
+  const { runtime, adapter } = makeRuntime({
+    config: { accounts: [runtimeAccount('default', { system: true, contextWindow: 400000, env: { [COMPACT_ENV]: '350K' } })] },
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const model = 'gemini-helium'
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 350000)
+  await runtime.ensureReady()
+  assert.deepEqual(launches, ['350000'])
+  assert.equal(runtime.status().contextWindows[model], 350000)
+  assert.equal(runtime.status().contextLimits[model], 'account')
+  runtime.configure({ contextWindow: 750000 })
+  runtime.catalog.mergeAccountInventories([[{ id: model, name: 'Gemini Helium' }]], {}, { [model]: 250000 })
+  assert.equal(runtime.status().contextWindows[model], 250000)
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 250000)
 })
 
 test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping IDE shims and WindowsApps stubs', async () => {

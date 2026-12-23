@@ -18,6 +18,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AccountProfile, EngineMode } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
+import { hasFileSession } from './credential-files.ts'
 import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
 
 /** Id of the implicit account that reuses this machine's own login. */
@@ -188,6 +189,8 @@ export interface AccountStatus {
   subscriptionName?: string
   /** Google asks the owner to verify this account before it serves again. */
   verificationRequired?: boolean
+  /** The account's ACP authentication failed and needs a fresh check or login. */
+  reloginRequired?: boolean
   /** Browser link that clears the verification, when upstream gave one. */
   verificationUrl?: string
   /** Upstream wording of the verification demand. */
@@ -507,6 +510,16 @@ export function accountEnv(layout: AccountLayout, platform: NodeJS.Platform = pr
   // Declared extras come first so the isolation variables below always win: a
   // profile `env.HOME` must never point two accounts at one credential store.
   const env: NodeJS.ProcessEnv = { ...layout.env }
+  for (const key of ['AGY_UNIFIED_LOGIN', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE']) {
+    if (env[key] === undefined && process.env[key] !== undefined) env[key] = process.env[key]
+  }
+  // Termux has no desktop keyring. A Linux sandbox must not use the host's
+  // Secret Service, even if a session bus becomes available after sign-in.
+  if (platform === 'android' || (platform === 'linux' && !layout.system)) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1'
+  } else if (hasFileSession(layout.homeDir, env)) {
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ??= '1'
+  }
   if (!layout.system) {
     env.HOME = layout.homeDir
     if (platform === 'win32') {
@@ -581,7 +594,8 @@ export function loginCommand(layout: AccountLayout, binary: string, platform: No
     if (layout.system) return cmd
     return `$env:USERPROFILE=${psQuote(layout.homeDir)}; $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'; ${cmd}`
   }
-  const prefix = layout.system ? '' : `HOME=${shellQuote(layout.homeDir)} `
+  const forceFile = !layout.system && (platform === 'linux' || platform === 'android')
+  const prefix = layout.system ? '' : `HOME=${shellQuote(layout.homeDir)} ${forceFile ? 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 ' : ''}`
   return `${prefix}${shellQuote(binary)} acp --login`
 }
 
@@ -608,7 +622,7 @@ export async function ensureLayout(
   engineMode: EngineMode = 'native',
 ): Promise<boolean> {
   mkdirSync(layout.homeDir, { recursive: true })
-  prepareHome(layout.geminiDir, layout.homeDir, engineMode)
+  prepareHome(layout.geminiDir, layout.homeDir, engineMode, accountEnv(layout, platform))
   if (layout.system || platform !== 'darwin') return false
   return ensureLoginKeychain(layout, run)
 }
@@ -653,7 +667,7 @@ export async function readAccountEmail(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
-  const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => emailFromToken(blob) !== undefined)
+  const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => emailFromToken(blob) !== undefined)
   return raw === undefined ? undefined : emailFromToken(raw)
 }
 
