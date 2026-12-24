@@ -7,8 +7,10 @@
 
 import { LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {
-  GenerateOptions, ImageAttachmentRef, ImageRequestTarget, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, ReasoningEffortId, ResolvedRetryPolicy, StreamChunk,
+  GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, ReasoningEffortId, ResolvedRetryPolicy, StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+type AdapterImageAttachmentRef = Parameters<LlmAdapter['imageRequestTarget']>[2]
+type AdapterImageRequestTarget = ReturnType<LlmAdapter['imageRequestTarget']>
 import { EFFORT_NAMES, nearestEffort } from './catalog.ts'
 import type { AntigravityRuntime } from './runtime.ts'
 
@@ -85,7 +87,7 @@ export class AntigravityAdapter extends LlmAdapter {
   }
 
   // 旧会话的附件记录可能缺 bytes/width/height；基类默认直接用 image.bytes，缺值会让校验失败。
-  override imageRequestTarget(_provider: string, _model: string, image: ImageAttachmentRef): ImageRequestTarget {
+  override imageRequestTarget(_provider: string, _model: string, image: AdapterImageAttachmentRef): AdapterImageRequestTarget {
     const positive = (value: number | undefined, fallback: number): number =>
       Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : fallback
     const bytes = positive(image?.bytes, 5 * 1024 * 1024)

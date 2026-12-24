@@ -17,9 +17,11 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { AccountProfile, EngineMode } from './config.ts'
-import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
+import { decodeStoredCredential, hasDualChannelCredentials, readStoredCredential, readStoredCredentialRaw } from './credential.ts'
 import { hasFileSession } from './credential-files.ts'
-import { defaultHome, prepareHome, type CommandRunner } from './preflight.ts'
+import { defaultHome, prepareHome, supportsUnifiedLogin, type CommandRunner, type LoginChannel } from './preflight.ts'
+
+export type { LoginChannel } from './preflight.ts'
 
 /** Id of the implicit account that reuses this machine's own login. */
 export const SYSTEM_ACCOUNT_ID = 'default'
@@ -183,6 +185,10 @@ export interface AccountStatus {
   sessions: number
   /** Signed-in address read from this account's own credential store. */
   email: string | undefined
+  /** Login channel of the stored credential (`unified` for 2.40+ OAuth, `legacy` otherwise). */
+  authChannel?: LoginChannel
+  /** Both unified and legacy credentials exist in this account's own storage. */
+  dualChannel?: boolean
   /** Authoritative subscription tier (`ULTRA` / `PRO` / `FREE` / `ENTERPRISE`) from `loadCodeAssist`. */
   subscriptionTier?: 'ULTRA' | 'PRO' | 'FREE' | 'ENTERPRISE'
   /** Human-readable plan name (e.g. `Google AI Ultra`, `Google AI Pro`). */
@@ -220,12 +226,18 @@ export interface LoginTicket {
   url: string
   /** Command the user can run in a terminal instead, when the UI cannot finish the flow. */
   command: string
+  /** Login channel the CLI was started for. */
+  channel: LoginChannel
 }
 
 /** Result of finishing an interactive sign-in. */
 export interface LoginResult {
   ok: boolean
   email: string | undefined
+  /** Login channel of the credential written by this sign-in. */
+  authChannel?: LoginChannel
+  /** Both unified and legacy credentials exist in this account's storage. */
+  dualChannel?: boolean
   error: string | undefined
 }
 
@@ -233,7 +245,7 @@ export interface LoginResult {
 export interface AccountAdmin {
   accounts(): AccountStatus[]
   /** Create the account's sandbox, then start an interactive sign-in and return its URL. */
-  beginLogin(accountId: string): Promise<LoginTicket>
+  beginLogin(accountId: string, channel?: LoginChannel): Promise<LoginTicket>
   /** Finish the sign-in with the authorization code the browser showed. */
   completeLogin(accountId: string, code: string): Promise<LoginResult>
   /** Abandon a pending sign-in. */
@@ -588,7 +600,39 @@ export function cliEnv(
  * @param platform - target platform, injectable for tests.
  * @returns a copy-pasteable command.
  */
-export function loginCommand(layout: AccountLayout, binary: string, platform: NodeJS.Platform = process.platform): string {
+export function loginCommand(
+  layout: AccountLayout,
+  binary: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: { channel?: LoginChannel; version?: string },
+): string {
+  if (options !== undefined && supportsUnifiedLogin(options.version)) {
+    const channel: LoginChannel = options.channel === 'legacy' ? 'legacy' : 'unified'
+    const envAssignments: [string, string][] = []
+    if (channel === 'legacy') {
+      envAssignments.push(['AGY_UNIFIED_LOGIN', '0'])
+    } else if (process.env.AGY_UNIFIED_LOGIN === '0' || layout.env.AGY_UNIFIED_LOGIN === '0') {
+      envAssignments.push(['AGY_UNIFIED_LOGIN', '1'])
+    }
+    if (platform === 'win32') {
+      const parts: string[] = []
+      if (!layout.system) {
+        parts.push(`$env:USERPROFILE=${psQuote(layout.homeDir)}`)
+        parts.push("$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'")
+      }
+      for (const [key, value] of envAssignments) parts.push(`$env:${key}=${psQuote(value)}`)
+      parts.push(`& ${psQuote(binary)} login --no-browser`)
+      return parts.join('; ')
+    }
+    const forceFile = !layout.system && (platform === 'linux' || platform === 'android')
+    const assignments = [
+      ...(layout.system ? [] : [`HOME=${shellQuote(layout.homeDir)}`]),
+      ...(forceFile ? ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1'] : []),
+      ...envAssignments.map(([key, value]) => `${key}=${value}`),
+    ]
+    const prefix = assignments.length > 0 ? `${assignments.join(' ')} ` : ''
+    return `${prefix}${shellQuote(binary)} login --no-browser`
+  }
   if (platform === 'win32') {
     const cmd = `& ${psQuote(binary)} acp --login`
     if (layout.system) return cmd
@@ -669,6 +713,36 @@ export async function readAccountEmail(
 ): Promise<string | undefined> {
   const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => emailFromToken(blob) !== undefined)
   return raw === undefined ? undefined : emailFromToken(raw)
+}
+
+/** Identity and login-channel facts read from one account's credential store. */
+export interface AccountAuthIdentity {
+  email: string | undefined
+  authChannel: LoginChannel | undefined
+  dualChannel: boolean
+}
+
+/**
+ * Read one account's email, login channel, and whether both channels hold a
+ * credential without exposing the credential itself.
+ * @param layout - account layout.
+ * @param run - helper command runner.
+ * @param platform - target platform, injectable for tests.
+ * @returns the identity facts; unsigned-in accounts carry no email or channel.
+ */
+export async function readAccountAuthIdentity(
+  layout: AccountLayout,
+  run: CommandRunner,
+  platform: NodeJS.Platform = process.platform,
+): Promise<AccountAuthIdentity> {
+  const credentialLayout = { ...layout, env: accountEnv(layout, platform) }
+  const read = await readStoredCredential(credentialLayout, run, platform, (blob) => emailFromToken(blob) !== undefined)
+  if (read === undefined) return { email: undefined, authChannel: undefined, dualChannel: false }
+  const email = emailFromToken(read.raw)
+  const dualChannel = email === undefined
+    ? false
+    : await hasDualChannelCredentials(credentialLayout, run, platform, { channel: read.channel, storage: read.storage })
+  return { email, authChannel: read.channel, dualChannel }
 }
 
 interface PoolEntry {

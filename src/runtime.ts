@@ -13,23 +13,28 @@ import { freemem, homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { AcpProcess, type AcpChild, type AcpConfigOption, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSpawner } from './acp-process.ts'
+import { AcpProcess, type AcpChild, type AcpConfigOption, type AcpElicitationRequest, type AcpElicitationResult, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpPromptResult, type AcpSpawner } from './acp-process.ts'
 import {
   applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isForegroundSteerMessage, isOwnMessage, MAIN_PURPOSE, mountBridge,
   pendingInput, permissionState, planPrompt,
   type Conversation, type SteerHandoff,
 } from './acp-session.ts'
 import {
-  AccountPool, accountEnv, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail,
+  AccountPool, accountEnv, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv,
+  readAccountAuthIdentity, readAccountEmail,
   SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, type AccountAdmin, type AccountLayout, type AccountStatus,
-  type CooldownKey, type Family, type LoginResult, type LoginTicket,
+  type AccountAuthIdentity, type CooldownKey, type Family, type LoginResult, type LoginTicket,
 } from './accounts.ts'
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type AvailableModel, type CatalogModel } from './catalog.ts'
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type QuotaSource } from './config.ts'
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, INVALID_ARGUMENT_NOTICE, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
-import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
+import {
+  ASK_USER_QUESTION_TOOL, buildAskUserQuestionArgs, elicitationResultFromToolOutcome,
+  isTimedAskUserQuestionSchema, normalizeAskUserQuestionArgs, parseElicitationForm,
+} from './elicitation.ts'
+import { AuthRejectedError, readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { COMPACT_ENV, ContextProbe, officialWindow } from './context-window.ts'
-import { loginFiles } from './credential-files.ts'
+import { hasFileSession, loginFiles } from './credential-files.ts'
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
@@ -42,7 +47,8 @@ import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool,
 import { hasNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME, type NativeMirrorArgs, type NativeMirrorOutput } from './native-mirror.ts'
 import {
   agyAtLeast, BRIDGE_AGENT, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
-  resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
+  loginArgs, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW,
+  type CommandRunner, type LoginChannel, type PreflightResult, type UnlockState,
 } from './preflight.ts'
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
 import { RouteHealth, type RouteHealthSnapshot } from './route-health.ts'
@@ -281,6 +287,8 @@ interface PumpContext {
 interface LoginSession {
   child: AcpChild
   url: string
+  channel: LoginChannel
+  env: NodeJS.ProcessEnv
 }
 
 /** Owner of the ACP processes, the MCP bridge, and every conversation. */
@@ -949,20 +957,56 @@ export class AntigravityRuntime implements AccountAdmin {
     return readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
   }
 
+  /**
+   * Read one account's email, login channel, and dual-channel state. Keeps the
+   * Windows machine-account `agy login --status` fallback for WinCred-only logins.
+   * @param slot - account slot.
+   * @param env - optional environment carrying the sign-in channel override.
+   * @returns the identity facts; unsigned-in accounts carry no email or channel.
+   */
+  private async slotAuthIdentity(slot: AccountSlot, env?: NodeJS.ProcessEnv): Promise<AccountAuthIdentity> {
+    const channelEnv = env?.AGY_UNIFIED_LOGIN
+    const layout = channelEnv !== undefined
+      ? { ...slot.layout, env: { ...slot.layout.env, AGY_UNIFIED_LOGIN: channelEnv } }
+      : slot.layout
+    const identity = await readAccountAuthIdentity(layout, this.host.runCommand).catch(
+      (): AccountAuthIdentity => ({ email: undefined, authChannel: undefined, dualChannel: false }),
+    )
+    if (identity.email !== undefined) return identity
+    const baseEnv = accountEnv(slot.layout)
+    if (process.platform === 'win32' && slot.layout.system && baseEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== '1') {
+      const email = await this.slotEmail(slot)
+      return { email, authChannel: identity.authChannel, dualChannel: identity.dualChannel }
+    }
+    return identity
+  }
+
   /** One uncached account-email pass; records its completion for {@link EMAIL_REFRESH_TTL_MS}. */
   private async refreshAccountEmailsOnce(): Promise<void> {
     await Promise.all([...this.slots.values()].map(async (slot) => {
       if (this.disposed) return
-      const email = await this.slotEmail(slot)
+      const identity = await this.slotAuthIdentity(slot)
       if (this.disposed) return
-      if (slot.email && slot.email !== email) {
+      const email = identity.email
+      const emailChanged = slot.email !== undefined && slot.email !== email
+      const channelChanged = slot.authChannel !== undefined && (
+        (identity.authChannel !== undefined && slot.authChannel !== identity.authChannel)
+        || (identity.dualChannel && !slot.dualChannel)
+      )
+      if (emailChanged || channelChanged) {
+        slot.relogin = undefined
+        slot.verification = undefined
         this.quota.forget(slot.layout.id)
-        if (slot.process) this.frontWindows.delete(slot.process)
+        forgetCachedPlan(slot.layout.geminiDir)
         slot.preflight = undefined
+        if (slot.process) this.frontWindows.delete(slot.process)
         if (this.clearSlotAuthState(slot)) this.notifyModelsChanged()
+        this.retireStaleFront(slot)
       }
       if (email && slot.relogin?.notSignedIn && !slot.email) slot.relogin = undefined
       slot.email = email
+      slot.authChannel = identity.authChannel
+      slot.dualChannel = identity.dualChannel
       if (email === undefined || email.length === 0) {
         slot.verification = undefined
       } else if (slot.relogin !== undefined) {
@@ -970,9 +1014,15 @@ export class AntigravityRuntime implements AccountAdmin {
       } else if (this.quotaSource() === 'cloudcode') {
         const snap = await this.quota.readFor(slot.layout.id, accountEnv(slot.layout), false, slot.layout).catch(() => undefined)
         if (slot.relogin !== undefined || this.slots.get(slot.layout.id) !== slot) return
-        if (!this.disposed && snap !== undefined) noteVerification(slot, snap)
-        if (!this.disposed && snap !== undefined && snap.status === 'ok') {
-          this.applyQuotaToSlot(slot, snap)
+        if (!this.disposed && snap !== undefined) {
+          noteVerification(slot, snap)
+          if (snap.reloginRequired === true) {
+            const catalogChanged = this.clearSlotAuthState(slot)
+            slot.relogin = { message: snap.error ?? 'Sign in to Antigravity again.', at: Date.now(), notSignedIn: true }
+            if (catalogChanged) this.notifyModelsChanged()
+          } else if (snap.status === 'ok') {
+            this.applyQuotaToSlot(slot, snap)
+          }
         }
       } else {
         await this.ensureSubscriptionPlan(slot)
@@ -1047,6 +1097,8 @@ export class AntigravityRuntime implements AccountAdmin {
           url: error.verificationUrl,
           at: Date.now(),
         }
+      } else if (error instanceof AuthRejectedError) {
+        slot.relogin = { message: error.message, at: Date.now(), notSignedIn: true }
       }
     }
   }
@@ -1176,11 +1228,30 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }
     const effectiveForce = force || this.hasElapsedExhaustedBucket(id, Date.now())
-    const snapshot = await this.quota.readFor(id, accountEnv(slot.layout), effectiveForce, slot.layout)
+    let snapshot: QuotaSnapshot
+    try {
+      snapshot = await this.quota.readFor(id, accountEnv(slot.layout), effectiveForce, slot.layout)
+    } catch (error) {
+      if (!(error instanceof AuthRejectedError)) throw error
+      const rejected: QuotaSnapshot = {
+        status: 'error',
+        updatedAt: new Date().toISOString(),
+        groups: [],
+        error: error.message,
+        reloginRequired: true,
+        notSignedIn: true,
+      }
+      if (this.disposed || this.slots.get(id) !== slot) return rejected
+      const catalogChanged = this.clearSlotAuthState(slot)
+      slot.relogin = { message: error.message, at: Date.now(), notSignedIn: true }
+      this.emailRefreshAt = 0
+      if (catalogChanged) this.notifyModelsChanged()
+      return rejected
+    }
     if (this.disposed || this.slots.get(id) !== slot || prior !== slot.relogin) return snapshot
     if (snapshot.status === 'ok') slot.relogin = undefined
     noteVerification(slot, snapshot)
-    if (snapshot.notSignedIn === true) {
+    if (snapshot.notSignedIn === true || snapshot.reloginRequired === true) {
       const catalogChanged = this.clearSlotAuthState(slot)
       slot.relogin = { message: snapshot.error ?? 'Sign in to Antigravity again.', at: Date.now(), notSignedIn: true }
       this.emailRefreshAt = 0
@@ -1268,7 +1339,9 @@ export class AntigravityRuntime implements AccountAdmin {
     if (merged.disabledModels === undefined && slot.disabledModels !== undefined) merged.disabledModels = [...slot.disabledModels]
     if (merged.subscriptionTier === undefined && slot.subscriptionTier !== undefined) merged.subscriptionTier = slot.subscriptionTier
     if (merged.subscriptionName === undefined && slot.subscriptionName !== undefined) merged.subscriptionName = slot.subscriptionName
-    if (merged.argonSharedWithGemini === undefined && slot.subscriptionTier === 'ULTRA') merged.argonSharedWithGemini = true
+    if (merged.argonSharedWithGemini === undefined && (merged.subscriptionTier === 'ULTRA' || merged.subscriptionTier === 'ENTERPRISE')) {
+      merged.argonSharedWithGemini = true
+    }
     return merged
   }
 
@@ -1380,6 +1453,8 @@ export class AntigravityRuntime implements AccountAdmin {
         cooldowns: this.pool.cooldowns(layout.id),
         sessions: sessions.get(layout.id) ?? 0,
         email: slot?.email ?? undefined,
+        ...(slot?.authChannel !== undefined ? { authChannel: slot.authChannel } : {}),
+        ...(slot?.dualChannel === true ? { dualChannel: true } : {}),
         ...(slot?.verification !== undefined ? {
           verificationRequired: true,
           ...(slot.verification.url !== undefined ? { verificationUrl: slot.verification.url } : {}),
@@ -1444,7 +1519,13 @@ export class AntigravityRuntime implements AccountAdmin {
   /** A normal same-slot token refresh must not restart a running agent. */
   private frontLogin(layout: AccountLayout, env: NodeJS.ProcessEnv): string {
     const files = loginFiles(layout.appDir, layout.homeDir, env)
-    return `${files.forced}:${files.unified}:${!!files.newest}`
+    return `${files.forced}:${files.unified}:${files.desktop}:${!!files.newest}`
+  }
+
+  /** Whether a sandboxed account mirrors refreshed credentials into its own CLI home. */
+  private mirrorsCliToken(slot: AccountSlot, env: NodeJS.ProcessEnv): boolean {
+    if (slot.layout.system) return false
+    return process.platform !== 'darwin' || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === '1' || hasFileSession(slot.layout.homeDir, env)
   }
 
   /** A CLI environment is fixed at spawn. Preserve resumable sessions, never interrupt a live turn. */
@@ -2613,10 +2694,14 @@ export class AntigravityRuntime implements AccountAdmin {
       await this.resetSession(conv)
     }
     const mirrorEnabled = engineMode === 'native' && conv.purpose === MAIN_PURPOSE && this.mirrorNativeSteps() && hasNativeMirrorTool(options.tools)
+    const allActiveSchemas = resolveActiveToolSchemas(options.tools, preparedMessages)
+    const askUserSchema = allActiveSchemas.find(t => t.name === ASK_USER_QUESTION_TOOL)
     const filteredTools = filterToolsForEngineMode(options.tools, engineMode)
     const activeSchemas = resolveActiveToolSchemas(filteredTools, preparedMessages)
     const tools = toBridgeTools(activeSchemas, promptCloak)
     conv.toolNames = new Set(tools.map(t => t.name))
+    conv.askUserQuestionAvailable = askUserSchema !== undefined
+    conv.askUserQuestionTimed = isTimedAskUserQuestionSchema(askUserSchema)
     conv.sandboxMode = sandboxMode
     conv.writableRoots = writableRoots
     const effort = this.effectiveEffort(options.model, asEffort(options.reasoningEffort) ?? this.defaultEffort())
@@ -3207,6 +3292,8 @@ export class AntigravityRuntime implements AccountAdmin {
       advertisedToolNames: new Set(),
       knownTools: new Map(),
       toolNames: new Set(),
+      askUserQuestionAvailable: false,
+      askUserQuestionTimed: false,
       reportedToolCalls: new Map(),
       opening: false,
       usageSource: undefined,
@@ -3248,7 +3335,7 @@ export class AntigravityRuntime implements AccountAdmin {
       // Preflight may be cached across a terminal login. Single-process ACP
       // resolves its credentials at startup, before the first session/new.
       slot.env = accountEnv(slot.layout)
-      if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, false, slot.env)) {
+      if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, this.mirrorsCliToken(slot, slot.env), slot.env)) {
         throw new LlmError('Antigravity CLI signed out. Sign in again before starting a session.', 'AUTH')
       }
       const login = this.frontLogin(slot.layout, slot.env)
@@ -3425,6 +3512,7 @@ export class AntigravityRuntime implements AccountAdmin {
       registerTenant: (tenantKey, tenant) => this.tenants.set(tenantKey, tenant),
       observeConfigOptions: options => this.observeSlotCatalog(slot, options, undefined),
       permission: request => this.answerPermission(conv, request),
+      elicitation: request => this.answerElicitation(conv, request),
       warn: message => this.host.log.warn(message),
     })
   }
@@ -3440,7 +3528,7 @@ export class AntigravityRuntime implements AccountAdmin {
     tools: readonly BridgeTool[],
     proc: AcpProcess,
   ): Promise<void> {
-    if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, !slot.layout.system && process.platform !== 'darwin', slot.env)) {
+    if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, this.mirrorsCliToken(slot, slot.env), slot.env)) {
       throw new LlmError('Antigravity CLI signed out. Sign in again before starting a session.', 'AUTH')
     }
     this.pool.touch(slot.layout.id)
@@ -3507,6 +3595,34 @@ export class AntigravityRuntime implements AccountAdmin {
       onNativeActionAllowed: id => conv.turn?.nativeActions.add(id),
       onMcpRejected: denial => conv.turn?.noteMcpDenial(denial),
     })
+  }
+
+  /**
+   * Bridge an ACP `elicitation/create` form request (emitted when `agy` calls
+   * its built-in `ask_question` tool) into a native DSH `ask_user_question`
+   * tool step so DSH presents its native composer card, records the reply
+   * bubble in the session transcript, and resumes the same ACP turn with the
+   * structured answer.
+   * @param conv - conversation bound to the ACP session.
+   * @param request - incoming `elicitation/create` parameters.
+   * @returns elicitation result, or `undefined` to reject with `-32601` so `agy` can fall back.
+   */
+  private async answerElicitation(
+    conv: Conversation,
+    request: AcpElicitationRequest,
+  ): Promise<AcpElicitationResult | undefined> {
+    if (conv.sessionId === undefined || request.sessionId !== conv.sessionId) return undefined
+    if (request.mode !== 'form') return undefined
+    const turn = conv.turn
+    if (turn === undefined || turn.finished || turn.abandoned) return { action: 'cancel' }
+    if (conv.isSubagent === true) return { action: 'decline' }
+    if (!conv.askUserQuestionAvailable) return undefined
+    const plan = parseElicitationForm(request)
+    if (plan === undefined) return undefined
+    const args = buildAskUserQuestionArgs(plan, { timed: conv.askUserQuestionTimed })
+    const call = turn.park(ASK_USER_QUESTION_TOOL, args, { rawResult: true })
+    const outcome = await call.result.promise
+    return elicitationResultFromToolOutcome(plan, outcome)
   }
 
   private async select(conv: Conversation, proc: AcpProcess, model: string, effort: Effort): Promise<boolean> {
@@ -3842,6 +3958,11 @@ export class AntigravityRuntime implements AccountAdmin {
             conv.sessionId as string,
             [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }],
           )
+          conv.promptSettled = Promise.allSettled([conv.promptSettled, p]).then(() => undefined)
+          return p
+        },
+        continueWithExtras: (blocks) => {
+          const p = proc.prompt(conv.sessionId as string, blocks)
           conv.promptSettled = Promise.allSettled([conv.promptSettled, p]).then(() => undefined)
           return p
         },
@@ -4251,16 +4372,19 @@ export class AntigravityRuntime implements AccountAdmin {
     ) {
       return 'lost'
     }
-    const toolDelta = consumeToolDelta(conv, tools)
-    const suffix = [...deferredDeltas, toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
-    // nonPureExtras carries its own text into buildToolResultPromptBlocks below; keep the suffix free of it to avoid repeating it.
-    const plainSuffix = [...deferredDeltas, toolDelta, ...unavailableImageNotes].filter(Boolean).join('\n\n')
     const pending = [...turn.pendingCalls.values()]
     turn.pendingCalls.clear()
     turn.deferredSteerExtras.length = 0
-    turn.deferredToolDeltas.length = 0
+    const allRaw = pending.every(call => call.rawResult === true)
     if (turn.finished || !this.isTurnLive(turn)) {
-      const { blocks } = await this.buildToolResultPromptBlocks(pending, results!, nonPureExtras, plainSuffix, promptCloak)
+      const queuedBlocks = turn.pendingSteerBlocks.splice(0)
+      const queuedTexts = queuedBlocks.filter((b): b is Extract<AcpPromptBlock, { type: 'text' }> => b.type === 'text').map(b => b.text)
+      const queuedImages = queuedBlocks.filter((b): b is Extract<AcpPromptBlock, { type: 'image' }> => b.type === 'image')
+      const toolDelta = consumeToolDelta(conv, tools)
+      turn.deferredToolDeltas.length = 0
+      // nonPureExtras carries its own text into buildToolResultPromptBlocks below; keep the suffix free of it to avoid repeating it.
+      const plainSuffix = [...deferredDeltas, toolDelta, ...queuedTexts, ...unavailableImageNotes].filter(Boolean).join('\n\n')
+      const { blocks } = await this.buildToolResultPromptBlocks(pending, results!, nonPureExtras, plainSuffix, promptCloak, queuedImages)
       conv.reportedToolCalls.clear()
       const nextTurn = this.newTurn(conv, messages, conv.engineMode ?? 'bridge', mirrorEnabled)
       for (const ev of turn.drainBufferedVisibleEvents()) nextTurn.events.push(ev)
@@ -4271,6 +4395,26 @@ export class AntigravityRuntime implements AccountAdmin {
       this.startPrompt(conv, proc, blocks)
       return 'resumed'
     }
+    if (allRaw) {
+      const extraBlockText = [extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
+      if (extraBlockText.length > 0) turn.pendingSteerBlocks.push({ type: 'text', text: extraBlockText })
+      for (const img of extraImages) turn.pendingSteerBlocks.push({ type: 'image', data: img.data, mimeType: img.mimeType })
+      for (const call of pending) {
+        const message = results.get(call.id) as Extract<RequestMessage, { role: 'tool' }>
+        call.result.resolve(this.toRawBridgeResult(message.content, message.isError === true))
+      }
+      return 'resumed'
+    }
+    const queuedBlocks = turn.pendingSteerBlocks.splice(0)
+    const queuedTexts = queuedBlocks.filter((b): b is Extract<AcpPromptBlock, { type: 'text' }> => b.type === 'text').map(b => b.text)
+    const queuedImages: Array<Extract<BridgeContent, { type: 'image' }>> = queuedBlocks
+      .filter((b): b is Extract<AcpPromptBlock, { type: 'image' }> => b.type === 'image')
+      .map(img => ({ type: 'image', data: img.data, mimeType: img.mimeType }))
+    const allExtraImages = [...queuedImages, ...extraImages]
+    const toolDelta = consumeToolDelta(conv, tools)
+    turn.deferredToolDeltas.length = 0
+    const suffix = [...deferredDeltas, toolDelta, ...queuedTexts, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
+    const plainSuffix = [...deferredDeltas, toolDelta, ...queuedTexts, ...unavailableImageNotes].filter(Boolean).join('\n\n')
     // Tool results that carry real images go back through session/prompt rather than the MCP reply:
     // agy offloads large MCP tool-result images to text links (offloadMedia), which blinds the model.
     // Cancelling the waiting turn and re-prompting on the same session keeps the visual context and the cache.
@@ -4280,7 +4424,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const hasPendingImages = this.host.canReadImages()
       && toolMessages.some(m => m.content.some(b => b.type === 'image' && b.offloaded !== true))
     if (hasPendingImages && conv.steerHandoff === undefined && !conv.steerDispatching && conv.pendingSteerMessages.length === 0) {
-      const { blocks, imageCount } = await this.buildToolResultPromptBlocks(pending, results!, nonPureExtras, plainSuffix, promptCloak)
+      const { blocks, imageCount } = await this.buildToolResultPromptBlocks(pending, results!, nonPureExtras, plainSuffix, promptCloak, queuedImages)
       if (imageCount > 0) {
         if (conv.sessionId === undefined) return 'lost'
         const prevSettled = conv.promptSettled
@@ -4308,13 +4452,24 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       // Every image failed to resolve: fall through to the ordinary MCP reply path.
     }
+    let lastMcpIndex = -1
+    for (let i = pending.length - 1; i >= 0; i--) {
+      if (pending[i]?.rawResult !== true) {
+        lastMcpIndex = i
+        break
+      }
+    }
     for (const [index, call] of pending.entries()) {
       const message = results.get(call.id) as Extract<RequestMessage, { role: 'tool' }>
-      const isLast = index === pending.length - 1
+      if (call.rawResult === true) {
+        call.result.resolve(this.toRawBridgeResult(message.content, message.isError === true))
+        continue
+      }
+      const isLast = index === lastMcpIndex
       const tail = isLast && suffix.length > 0 ? `\n\n${suffix}` : ''
       const result = await this.toBridgeResult(call.name, message.content, message.isError === true, Buffer.byteLength(tail, 'utf8'))
       if (tail.length > 0) result.content.push({ type: 'text', text: tail })
-      if (isLast && extraImages.length > 0) result.content.push(...extraImages)
+      if (isLast && allExtraImages.length > 0) result.content.push(...allExtraImages)
       call.result.resolve(result)
     }
     return 'resumed'
@@ -4330,6 +4485,7 @@ export class AntigravityRuntime implements AccountAdmin {
     nonPureExtras: readonly RequestMessage[],
     suffix: string,
     promptCloak: boolean,
+    queuedImages: readonly AcpPromptBlock[] = [],
   ): Promise<{ blocks: AcpPromptBlock[]; imageCount: number; bridgeResults: Map<string, BridgeToolResult> }> {
     const blocks: AcpPromptBlock[] = []
     const bridgeResults = new Map<string, BridgeToolResult>()
@@ -4360,6 +4516,10 @@ export class AntigravityRuntime implements AccountAdmin {
     if (suffix.length > 0) {
       blocks.push({ type: 'text', text: `\n\n${suffix}` })
     }
+    if (queuedImages.length > 0) {
+      blocks.push(...queuedImages)
+      imageCount += queuedImages.length
+    }
     if (nonPureExtras.length > 0) {
       // safeReadImage degrades an unreadable steer image to an `[image ... unavailable]` note instead of failing delivery.
       const extraBlocks = await inputPrompt(nonPureExtras, this.safeReadImage, { omitPureToolUpdates: true, cloak: promptCloak })
@@ -4377,6 +4537,20 @@ export class AntigravityRuntime implements AccountAdmin {
         : '\n\nContinue the task with these tool results.',
     })
     return { blocks, imageCount, bridgeResults }
+  }
+
+  private toRawBridgeResult(content: readonly ContentBlock[], isError: boolean): BridgeToolResult {
+    const items: BridgeContent[] = []
+    for (const block of content) {
+      if (block.type === 'text') {
+        if (block.text.length > 0) items.push({ type: 'text', text: block.text })
+      } else {
+        const rendered = renderTranscript([{ role: 'user', content: [block] }])
+        if (rendered.length > 0) items.push({ type: 'text', text: rendered })
+      }
+    }
+    if (items.length === 0) items.push({ type: 'text', text: '(no output)' })
+    return { content: items, ...isError ? { isError: true } : {} }
   }
 
   private isTurnLive(turn: AcpTurn): boolean {
@@ -4717,7 +4891,8 @@ export class AntigravityRuntime implements AccountAdmin {
       if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
         return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true }
       }
-      const call = turn.park(targetName, targetArgs)
+      const normalizedArgs = targetName === ASK_USER_QUESTION_TOOL ? normalizeAskUserQuestionArgs(targetArgs) : targetArgs
+      const call = turn.park(targetName, normalizedArgs)
       return this.awaitCall(turn, call, request.signal)
     }
     if (!conv.toolNames.has(request.name)) {
@@ -4728,7 +4903,8 @@ export class AntigravityRuntime implements AccountAdmin {
     if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
       return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true }
     }
-    const call = turn.park(request.name, request.arguments)
+    const normalizedArgs = request.name === ASK_USER_QUESTION_TOOL ? normalizeAskUserQuestionArgs(request.arguments) : request.arguments
+    const call = turn.park(request.name, normalizedArgs)
     return this.awaitCall(turn, call, request.signal)
   }
 
@@ -4818,19 +4994,26 @@ export class AntigravityRuntime implements AccountAdmin {
   /**
    * Prepare an account sandbox and start an interactive sign-in.
    * @param accountId - account to sign in.
+   * @param channel - login channel to start (`unified` by default).
    * @returns the authorization URL and a terminal command fallback.
    */
-  async beginLogin(accountId: string): Promise<LoginTicket> {
+  async beginLogin(accountId: string, channel: LoginChannel = 'unified'): Promise<LoginTicket> {
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     const slot = this.slotFor(accountId)
     const binary = this.binary ?? resolveAgyBinary(this.host.config.command)
     this.binary = binary
     await ensureLayout(slot.layout, this.host.runCommand, process.platform, this.engineMode())
     if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
-    const command = loginCommand(slot.layout, binary)
+    const version = this.contextProbe.current?.version ?? await readVersion(binary, this.host.runCommand)
+    const resolved = loginArgs(binary, version, channel)
+    const loginEnv: NodeJS.ProcessEnv = {
+      ...accountEnv(slot.layout),
+      AGY_UNIFIED_LOGIN: resolved.channel === 'legacy' ? '0' : '1',
+    }
+    const command = loginCommand(slot.layout, binary, process.platform, { channel: resolved.channel, version })
     this.logins.get(accountId)?.child.terminate()
     this.logins.delete(accountId)
-    const child = this.host.spawnAcp([binary, 'acp', '--login'], slot.layout.workspace, accountEnv(slot.layout))
+    const child = this.host.spawnAcp(resolved.argv, slot.layout.workspace, loginEnv)
     const url = await readLoginUrl(child, 45_000)
     if (this.disposed) {
       child.terminate()
@@ -4838,12 +5021,21 @@ export class AntigravityRuntime implements AccountAdmin {
       throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
     }
     if (url.length === 0) {
+      const stderr = child.stderrTail().trim()
       child.terminate()
-      throw new LlmError(`Antigravity returned no sign-in URL for account "${accountId}". Run this in a terminal instead: ${command}`, 'AUTH')
+      throw new LlmError(
+        `Antigravity returned no sign-in URL for account "${accountId}".${stderr.length > 0 ? ` ${stderr}` : ''} Run this in a terminal instead: ${command}`,
+        'AUTH',
+      )
     }
     void child.exited.then(() => { if (this.logins.get(accountId)?.child === child) this.logins.delete(accountId) })
-    this.logins.set(accountId, { child, url })
-    return { accountId, url, command }
+    this.logins.set(accountId, { child, url, channel: resolved.channel, env: loginEnv })
+    return { accountId, url, command, channel: resolved.channel }
+  }
+
+  /** Whether an interactive sign-in is currently pending for any account. */
+  hasPendingLogins(): boolean {
+    return this.logins.size > 0
   }
 
   /**
@@ -4857,25 +5049,45 @@ export class AntigravityRuntime implements AccountAdmin {
     if (session === undefined) return { ok: false, email: undefined, error: 'No sign-in is pending for this account.' }
     const slot = this.slotFor(accountId)
     session.child.stdin.write(`${code.trim()}\n`)
-    const outcome = await Promise.race([session.child.exited, delay(120_000).then(() => 'timeout' as const)])
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      session.child.exited,
+      new Promise<'timeout'>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve('timeout'), 120_000)
+        timeoutHandle.unref?.()
+      }),
+    ]).finally(() => {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle)
+    })
     if (this.logins.get(accountId)?.child === session.child) this.logins.delete(accountId)
     if (outcome === 'timeout') {
       session.child.terminate()
       return { ok: false, email: undefined, error: 'The sign-in did not finish within 120 seconds.' }
     }
-    let email = await this.slotEmail(slot)
-    for (let attempt = 0; email === undefined && outcome.code === 0 && attempt < 3; attempt++) {
-      await delay(150)
-      email = await this.slotEmail(slot)
+    if (outcome.code === 0) {
+      try {
+        syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, false, session.env)
+      } catch {
+        // The credential read below decides whether the sign-in actually landed.
+      }
     }
-    slot.email = email
+    let identity = await this.slotAuthIdentity(slot, session.env)
+    for (let attempt = 0; identity.email === undefined && outcome.code === 0 && attempt < 3; attempt++) {
+      await delay(150)
+      identity = await this.slotAuthIdentity(slot, session.env)
+    }
+    slot.email = identity.email
+    slot.authChannel = identity.authChannel
+    slot.dualChannel = identity.dualChannel
     this.quota.clear()
     // This account's credential just changed; the cached pass predates it.
     this.emailRefreshAt = 0
-    const ok = email !== undefined || outcome.code === 0
+    const ok = identity.email !== undefined || outcome.code === 0
     if (ok) {
       // Even a same-slot re-login can replace the identity. Retire the old
       // process on the next idle request rather than interrupt a live tool.
+      this.quota.forget(slot.layout.id)
+      forgetCachedPlan(slot.layout.geminiDir)
       slot.env = accountEnv(slot.layout)
       slot.preflight = undefined
       if (slot.process) this.frontWindows.delete(slot.process)
@@ -4883,7 +5095,9 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     return {
       ok,
-      email,
+      email: slot.email,
+      ...(slot.authChannel !== undefined ? { authChannel: slot.authChannel } : {}),
+      ...(slot.dualChannel ? { dualChannel: true } : {}),
       error: ok ? undefined : `agy exited with code ${String(outcome.code)} ${session.child.stderrTail()}`.trim(),
     }
   }
@@ -5259,7 +5473,7 @@ export function mapError(error: unknown): Error {
   if (/VALIDATION_REQUIRED|verify your account/i.test(message)) {
     return new LlmError(`${message} Open Settings → Antigravity and use "Verify" on the account card to finish Google account verification.`, 'AUTH', { cause: error })
   }
-  if (/authentication required|not (?:signed|logged) in|unauthenticated|sign in|\binvalid_grant\b|\bSUBSCRIPTION_REQUIRED\b|you do not have a valid license of this product/i.test(message)) {
+  if (/authentication required|not (?:signed|logged) in|unauthenticated|sign in|\binvalid_grant\b|\bSUBSCRIPTION_REQUIRED\b|\bunauthorized_client\b|\binvalid_client\b|\bGOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT\b|\bUNSUPPORTED_CLIENT\b|you do not have a valid license of this product/i.test(message)) {
     return new LlmError(labeled('AUTH', message), 'AUTH', { cause: error })
   }
   if (isModelCapacityFailure(message) || /quota|resource.?exhausted|limit reached|exceeded your/i.test(message)) return new LlmError(labeled('QUOTA', message), 'QUOTA', { cause: error })

@@ -2,7 +2,7 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 一级模型供应商接入的插件。模型出现在输入框右下角的模型选择器里，与 DeepSeek 等直连 provider 同级使用；工具、权限、压缩与子代理由 DSH 负责，模型推理经官方 `agy acp` 的 ACP v1 通道完成。
 
-本仓库是 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 中 `dsh-llm-antigravity-acp` 的个人维护版本，已合入上游 **0.4.10**（`5914395`，2026-12-22），并保留面向 Windows 与 DSH 0.3.x 的本地修复。上游 MIT 许可与原始版权声明见 [LICENSE](./LICENSE)。
+本仓库是 [lili-luo/dsh-plugin-bundle](https://github.com/lili-luo/dsh-plugin-bundle) 中 `dsh-llm-antigravity-acp` 的个人维护版本，已合入上游 **0.4.11**（`cf0d302`，2026-12-23），并保留面向 Windows 与 DSH 0.3.x / 0.4.x 的本地修复。上游 MIT 许可与原始版权声明见 [LICENSE](./LICENSE)。
 
 ## 相对上游的本地改动
 
@@ -12,7 +12,7 @@
 - **急切工具声明**：`src/runtime.ts` 在 `loadSession` 与正式会话 `newSession` 的 `_meta.antigravity` 中带 `forceAllToolsEager: true`，并在 `listTools` 为每个工具加 `_meta: { 'antigravity/alwaysLoad': true }`；`src/history.ts` 的 `bridgeSystemPrompt` 相应说明 DSH 工具位于 `dsh_dsh` MCP 服务器，不应调用裸 `call_mcp_tool`。
 - **路径防护**：`src/tool-bridge.ts` 保留 `isRemoteOrDevicePath`，防止 Windows UNC / 设备路径在 `realpathSync` 阶段触发 SMB 认证。
 - **会话内联图片投递**：`src/runtime.ts` 的 `deliverResults` 在工具结果带真实图片时，于同一 `sessionId` 上 `session/cancel` 后通过 `session/prompt` 发送 `buildToolResultPromptBlocks` 构造的 `<tool_result>` 文本与紧随其后的图片块，避免 `agy` 的 `offloadMedia` 把大图卸载成路径文本；`turn.finished` 续接分支同样使用该 blocks 并记入 `conv.reanswer.blocks`。
-- **兼容范围**：`package.json` 的 `engines.dsh` 为 `>=0.2.0-rc.1 <0.4.0-0`（覆盖 DSH 0.2.x 与 0.3.x）。
+- **兼容范围**：`package.json` 的 `engines.dsh` 为 `>=0.2.0-rc.1 <0.5.0-0`（覆盖 DSH 0.2.x、0.3.x 与 0.4.x）。
 - **测试**：包含本地新增的 `tests/tool-guard.test.mjs`（截断图片、Windows 路径防护与 `native workspace-write` 拒绝用例）。
 
 随上游 0.4.10 已由上游原生实现取代、不再单独维护的旧本地改动：
@@ -21,8 +21,9 @@
 - **Cloud Code OAuth 客户端外置**：上游 0.4.3 起发行包不再内置 OAuth 客户端密钥，凭据过期时经已登录账号的官方 CLI 刷新；不再需要 `DSH_ANTIGRAVITY_OAUTH_CLIENTS`。
 - **上下文窗口截断判据**：上游 0.4.10 的 `ContextProbe` 对 `agy ≥ 1.5.32` 使用官方 ACP 压缩（`AGY_CLI_AUTO_COMPACT_OVERRIDE`，默认 512,000，上限 786,432），旧的 `cappedConfiguredContextWindow` 判据已被取代。
 
-已合入的上游 0.4.3–0.4.10 主要变更：
+已合入的上游 0.4.3–0.4.11 主要变更：
 
+- `0.4.11`（`cf0d302`）：新增 `agy 2.40+` Unified OAuth 通道、双通道检测与 ACP elicitation（`ask_question`）桥接。
 - `0.4.10`（`0665e46`）：修复 `agy` 把 `⚠ INVALID_ARGUMENT (code 400)` 当作正常回答显示的问题；仅在成功加载新工具组、尚无正文且没有操作重放风险时，在原生命令安全的前提下重建一次会话并沿用工具结果。
 - `0.4.9`（`a82fdc1`）：修复 `agy` 将模型额度耗尽与登录过期提示作为普通回复发出时不切号的问题；换号时保留已有的 DSH 工具结果。
 - `0.4.8`（`b2654fd`）：新增 Google 企业版 / 团队版套餐识别与徽标，修正 `Gemini Teams Premium` 误标，适配企业套餐配额展示。

@@ -15,7 +15,7 @@ import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, RequestMessage, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
-import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME, type NativeSandboxMode } from './history.ts'
+import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME, type AcpPromptBlock, type NativeSandboxMode } from './history.ts'
 import { labeled } from './labels.ts'
 import { NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME, type NativeMirrorArgs, type NativeMirrorOutput } from './native-mirror.ts'
 import type { StepUsageBatch, StepUsageSample } from './usage-db.ts'
@@ -51,7 +51,24 @@ export const INVALID_ARGUMENT_NOTICE = `${INVALID_ARGUMENT_HEAD} Request contain
 // license reminder is part of the quota notice, not a sign-in failure.
 const CAPACITY_HEAD = 'you have exhausted your capacity on this model'
 const CAPACITY_NOTICE = `${CAPACITY_HEAD}. if you believe this is an error, please confirm that there is a valid license associated with your account.`
-const AUTH_NOTICE_HEADS = ['unauthenticated', 'authentication required', 'not logged in', 'not signed in', 'invalid_grant', 'validation_required']
+const AUTH_NOTICE_HEADS = [
+  'unauthenticated',
+  'authentication required',
+  'not logged in',
+  'not signed in',
+  'invalid_grant',
+  'validation_required',
+  'unauthorized_client',
+  'invalid_client',
+  'google_tos_not_supported_by_client',
+  'unsupported_client',
+]
+/** Upstream OAuth/TOS rejections that only appear inside a marked notice. */
+const AUTH_NOTICE_PATTERNS = [
+  /oauth2:\s*"?unauthorized_client"?/i,
+  /GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT/i,
+  /UNSUPPORTED_CLIENT/i,
+] as const
 /**
  * Quota notices agy streams behind a warning mark. Each entry is a complete
  * opening; a shorter buffer that is still a prefix of one of them is held.
@@ -164,6 +181,13 @@ function classifyMarkedAuth(raw: string, body: string, final: boolean): AgentNot
     if (tail !== '' && tail !== '.' && !tail.startsWith(':') && !tail.startsWith('(')) continue
     if (!final && !warningLineEnded(raw)) return { kind: 'hold' }
     return { kind: 'error', code: 'AUTH', message: body }
+  }
+  if (AUTH_NOTICE_PATTERNS.some(pattern => pattern.test(body))) {
+    if (!final && !warningLineEnded(raw)) return { kind: 'hold' }
+    return { kind: 'error', code: 'AUTH', message: body }
+  }
+  if (!final && !warningLineEnded(raw) && text.length <= 80 && ('oauth2:'.startsWith(text) || text.startsWith('oauth2:'))) {
+    return { kind: 'hold' }
   }
   return undefined
 }
@@ -317,6 +341,8 @@ export interface ParkedCall {
   readonly id: ToolCallId
   readonly name: string
   readonly argumentsJson: string
+  /** True when the result feeds a local ACP handler (such as `elicitation/create`) and must not be truncated by MCP limits. */
+  readonly rawResult?: boolean
   readonly result: Deferred<BridgeToolResult>
 }
 
@@ -348,6 +374,8 @@ export interface McpPermissionDenial {
 
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
 export const MAX_PERMISSION_CONTINUATIONS = 2
+/** Maximum in-place continuation prompts sent per turn to flush deferred steering/notification extras after an elicitation step. */
+export const MAX_STEER_CONTINUATIONS = 4
 
 /** Event observed during one ACP turn. */
 export type TurnEvent =
@@ -435,8 +463,12 @@ export class AcpTurn {
   continuations = 0
   /** In-place continuations sent after `agy` aborted `session/prompt` on a denied native built-in tool call. */
   permissionContinuations = 0
+  /** In-place continuations sent to deliver steering/notification messages that arrived during a raw elicitation step. */
+  steerContinuations = 0
   /** Unhandled native built-in permission denials since the last visible text or MCP tool park. */
   readonly pendingNativeDenials: NativePermissionDenial[] = []
+  /** Prompt blocks queued for steering/notification messages that arrived during a raw elicitation call. */
+  readonly pendingSteerBlocks: AcpPromptBlock[] = []
   /** Most recent native built-in permission denial in this turn, used as visible fallback after continuation cap. */
   lastNativeDenial: NativePermissionDenial | undefined
   /** Most recent MCP tool permission denial in this turn, so a zero-output abort surfaces PERMISSION_DENIED instead of EMPTY_RESPONSE. */
@@ -472,6 +504,8 @@ export class AcpTurn {
   readonly inFlightNativeTools = new Set<string>()
   /** ACP toolCallIds known to be MCP calls (protects against sparse `tool_call_update` payloads omitting `name`/`title`). */
   private readonly mcpToolCallIds = new Set<string>()
+  /** ACP toolCallIds of built-in `ask_question` calls bridged via `elicitation/create` (never mirrored as `agy_native`). */
+  private readonly bridgedAskQuestionIds = new Set<string>()
   /** Parked MCP calls created via `park()` whose deferreds have not been resolved yet (covers the `parkSettleMs` window). */
   private readonly unsettledParkedIds = new Set<string>()
   /** Listeners invoked when this turn is abandoned so waiting fallbacks escape promptly. */
@@ -649,6 +683,7 @@ export class AcpTurn {
     this.inFlightNativeTools.clear()
     for (const id of previous.inFlightNativeTools) this.inFlightNativeTools.add(id)
     for (const id of previous.mcpToolCallIds) this.mcpToolCallIds.add(id)
+    for (const id of previous.bridgedAskQuestionIds) this.bridgedAskQuestionIds.add(id)
     for (const id of previous.tracedToolCallIds) this.tracedToolCallIds.add(id)
     this.backgroundSubagentCallIds.clear()
     for (const id of previous.backgroundSubagentCallIds) this.backgroundSubagentCallIds.add(id)
@@ -739,9 +774,10 @@ export class AcpTurn {
    * Register one agent tool call.
    * @param name - DSH tool name.
    * @param args - parsed arguments.
+   * @param options - optional parking behavior (e.g. `rawResult` for ACP elicitation bridging).
    * @returns the parked call.
    */
-  park(name: string, args: Record<string, unknown>): ParkedCall {
+  park(name: string, args: Record<string, unknown>, options?: { rawResult?: boolean }): ParkedCall {
     this.wakeBackgroundWait('resumed', 'Background task initiated a tool call.')
     const held = this.recoverNoticeHold()
     if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
@@ -767,6 +803,7 @@ export class AcpTurn {
       id,
       name,
       argumentsJson: JSON.stringify(args),
+      ...(options?.rawResult === true ? { rawResult: true } : {}),
       result: trackedDeferred,
     }
     this.calls.set(call.id, call)
@@ -801,6 +838,15 @@ export class AcpTurn {
     ) {
       if (this.mcpToolCallIds.has(update.toolCallId) || isMcpToolUpdate(update)) {
         this.mcpToolCallIds.add(update.toolCallId)
+        const wasBusy = this.inFlightNativeTools.size > 0
+        this.inFlightNativeTools.delete(update.toolCallId)
+        if (wasBusy && this.inFlightNativeTools.size === 0) {
+          this.onNativeToolSettled?.()
+        }
+        return
+      }
+      if (this.bridgedAskQuestionIds.has(update.toolCallId) || isBridgedAskQuestionUpdate(update)) {
+        this.bridgedAskQuestionIds.add(update.toolCallId)
         const wasBusy = this.inFlightNativeTools.size > 0
         this.inFlightNativeTools.delete(update.toolCallId)
         if (wasBusy && this.inFlightNativeTools.size === 0) {
@@ -966,6 +1012,7 @@ export class AcpTurn {
     this.abandoned = true
     this.deferredSteerExtras.length = 0
     this.deferredToolDeltas.length = 0
+    this.pendingSteerBlocks.length = 0
     this.pendingCalls.clear()
     this.unsettledParkedIds.clear()
     this.resolveAllMirrorCalls('cancelled', reason)
@@ -989,6 +1036,15 @@ function isMcpToolUpdate(update: AcpSessionUpdate): boolean {
   const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : ''
   if (rawName === 'call_mcp_tool' || rawTitle.startsWith('MCP Tool ')) return true
   return rawName.startsWith('mcp_') || rawTitle.startsWith('mcp_')
+}
+
+function isBridgedAskQuestionUpdate(update: AcpSessionUpdate): boolean {
+  const meta = update._meta
+  const rawName = typeof update.name === 'string' && update.name.trim().length > 0
+    ? update.name.trim()
+    : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '')
+  const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : ''
+  return rawName === 'ask_question' || rawTitle === 'Run ask_question' || rawTitle === 'ask_question'
 }
 
 interface NativeBuiltinToolDescription {
@@ -1061,6 +1117,8 @@ export interface PumpHost {
   continuePrompt(): Promise<AcpPromptResult>
   /** Send one in-place sandbox-policy refusal notice in the same session when `agy` aborts a turn after denying a built-in tool. */
   continueAfterPermissionDenial?(denials: readonly NativePermissionDenial[]): Promise<AcpPromptResult>
+  /** Send one in-place prompt in the same session to deliver steering/notification blocks queued while answering an elicitation. */
+  continueWithExtras?(blocks: readonly AcpPromptBlock[]): Promise<AcpPromptResult>
   /** Request cancellation of the running turn. */
   cancel(): void
   /** Observe the final usage of a prompt turn. */
@@ -1375,6 +1433,19 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
             break
           }
         }
+        if (!steerYield && stop === 'end_turn' && turn.pendingSteerBlocks.length > 0) {
+          const extras = turn.pendingSteerBlocks.splice(0)
+          if (host.continueWithExtras !== undefined && turn.steerContinuations < MAX_STEER_CONTINUATIONS) {
+            yield * flushHeldText()
+            turn.steerContinuations++
+            turn.promptEnded = false
+            void host.continueWithExtras(extras).then(
+              result => turn.pushDone(result),
+              (error: unknown) => turn.pushError(error instanceof Error ? error : new Error(String(error))),
+            )
+            break
+          }
+        }
         if (!steerYield && stop === 'end_turn' && host.verifyEndTurn !== undefined) {
           const hadZeroThoughtHold = !sawStepThought && heldZeroThoughtText.length > 0 && !emittedVisibleText
           if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
@@ -1397,7 +1468,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         }
         turn.finished = true
         yield * close()
-        const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + 1
+        const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + turn.steerContinuations + 1
         host.recordUsage(event.result.usage, calls)
         const finalSample = await host.consumeStepUsage?.({ final: !steerYield })
         let usage: TimedTokenUsage | undefined

@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-protocol'
-import { isDefaultSystemLabel, type AccountStatus, type LoginResult, type LoginTicket } from './accounts.ts'
+import { isDefaultSystemLabel, type AccountStatus, type LoginChannel, type LoginResult, type LoginTicket } from './accounts.ts'
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, type AccountProfile } from './config.ts'
 import type { QuotaSnapshot } from './quota.ts'
 import type { AntigravityRuntime, LiveOverrides, RuntimeStatus } from './runtime.ts'
@@ -67,6 +67,8 @@ function parseQuotaRequest(value: unknown): QuotaRequest | undefined {
 /** Request of `login`: the account whose interactive sign-in should start. */
 export interface LoginRequest {
   accountId: string
+  /** Login channel to start; defaults to `unified` on modern CLIs. */
+  channel?: LoginChannel
 }
 
 /** Request of `loginCode`: the account plus the code its browser page displayed. */
@@ -86,7 +88,13 @@ function parseAccountRequest(value: unknown, label: string): Record<string, unkn
 }
 
 function parseLoginRequest(value: unknown): LoginRequest {
-  return { accountId: parseAccountId(parseAccountRequest(value, 'login request').accountId, 'login request') }
+  const record = parseAccountRequest(value, 'login request')
+  const accountId = parseAccountId(record.accountId, 'login request')
+  const channel = record.channel
+  if (channel !== undefined && channel !== 'unified' && channel !== 'legacy') {
+    throw new TypeError('Invalid antigravity login request.channel')
+  }
+  return { accountId, ...(channel !== undefined ? { channel } : {}) }
 }
 
 function parseLoginCodeRequest(value: unknown): LoginCodeRequest {
@@ -493,7 +501,7 @@ export class AntigravityRemote extends TypertRemoteService {
    * @returns one row per account in configured order.
    */
   async accounts(): Promise<AccountStatus[]> {
-    await this.options.runtime.refreshAccountEmails()
+    await this.options.runtime.refreshAccountEmails({ force: this.options.runtime.hasPendingLogins() })
     return this.options.runtime.accounts()
   }
 
@@ -503,7 +511,8 @@ export class AntigravityRemote extends TypertRemoteService {
    * @returns the authorization URL and the equivalent terminal command.
    */
   login(request: LoginRequest): Promise<LoginTicket> {
-    return this.options.runtime.beginLogin(parseLoginRequest(request).accountId)
+    const parsed = parseLoginRequest(request)
+    return this.options.runtime.beginLogin(parsed.accountId, parsed.channel)
   }
 
   /**

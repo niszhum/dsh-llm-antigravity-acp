@@ -14,6 +14,7 @@
 import { SYSTEM_ACCOUNT_ID, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
 import {
+  AuthRejectedError,
   inspectCloudCodeAccount,
   VerificationRequiredError,
   type CloudCodeTransport,
@@ -21,6 +22,7 @@ import {
 } from './cloudcode.ts'
 import type { Effort, QuotaSource } from './config.ts'
 import { readStoredCredentialRaw } from './credential.ts'
+import { hasFileSession } from './credential-files.ts'
 import { readVersion, syncOAuthToken, usageCommand, type CommandRunner } from './preflight.ts'
 
 /** One quota window. */
@@ -160,6 +162,8 @@ export interface QuotaSnapshot {
   error?: string
   /** The CLI reported no login, or a legacy print-mode preflight found no credential. */
   notSignedIn?: boolean
+  /** The stored OAuth login was rejected and must be renewed by signing in again. */
+  reloginRequired?: boolean
   /** Google asks the owner to verify this account (Cloud Code 403 `VALIDATION_REQUIRED`). */
   verificationRequired?: boolean
   /** Browser link that clears the verification, when upstream gave one. */
@@ -513,6 +517,18 @@ export class QuotaReader {
           return snapshot
         }
       } catch (cloudError) {
+        // The CLI's own OAuth renewal was rejected: no other read can recover it.
+        if (cloudError instanceof AuthRejectedError) {
+          this.cached.delete(accountId)
+          return {
+            status: 'error',
+            updatedAt: new Date().toISOString(),
+            groups: [],
+            error: cloudError.message,
+            reloginRequired: true,
+            notSignedIn: true,
+          }
+        }
         // Google wants the owner to verify the account: `agy /usage` would
         // only hide the demand and its link, so report it as-is.
         if (cloudError instanceof VerificationRequiredError) {
@@ -557,10 +573,35 @@ export class QuotaReader {
           if (!/(?:^|[=\s])gemini:antigravity\s*$/im.test(probe.stdout)) return this.signedOut(accountId)
         }
       }
-      if (layout && !layout.system && process.platform !== 'darwin') {
+      if (layout && !layout.system && (process.platform !== 'darwin' || env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === '1' || hasFileSession(layout.homeDir, env))) {
         if (!syncOAuthToken(layout.geminiDir, layout.homeDir, true, env)) return this.signedOut(accountId)
       }
       const result = await this.run(argv, 45_000, env)
+      if (argv[1] === 'usage') {
+        const text = `${result.stdout}\n${result.stderr}`
+        let failed = (result.code !== null && result.code !== 0) || result.stderr.trim().length > 0
+        if (!failed && result.stdout.trim()) {
+          try { failed = extractUsageError(JSON.parse(result.stdout)) !== undefined } catch { /* non-JSON success output */ }
+        }
+        if (failed && /\b(?:unauthorized_client|invalid_grant|invalid_client)\b/i.test(text)) {
+          let errorText = result.stderr.trim() || result.stdout.trim()
+          if (result.stdout.trim()) {
+            try {
+              const parsedError = extractUsageError(JSON.parse(result.stdout))
+              if (parsedError !== undefined) errorText = parsedError
+            } catch { /* keep raw output */ }
+          }
+          this.cached.delete(accountId)
+          return {
+            status: 'error',
+            updatedAt: new Date().toISOString(),
+            groups: [],
+            error: errorText || 'Antigravity OAuth credential was rejected.',
+            notSignedIn: true,
+            reloginRequired: true,
+          }
+        }
+      }
       if (argv[1] === 'usage' && usageRequiresLogin(result.stdout, result.stderr)) {
         return this.signedOut(accountId)
       }

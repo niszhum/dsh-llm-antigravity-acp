@@ -62,6 +62,7 @@ const { DatabaseSync } = req('node:sqlite')
 const log = process.env.FAKE_AGY_LOG
 const initLog = process.env.FAKE_AGY_INIT
 const mcpLog = process.env.FAKE_AGY_MCP
+const elicitationLog = process.env.FAKE_AGY_ELICITATION_LOG
 const lifecycleLog = process.env.FAKE_AGY_LIFECYCLE
 /** JSONL of every `session/set_config_option` write, for tests that pin the selection handshake. */
 const configLog = process.env.FAKE_AGY_CONFIG_LOG
@@ -234,6 +235,47 @@ function askPermission(s, toolCall, sessionIdOverride, optionsMode) {
   })
 }
 
+function askElicitation(s, spec) {
+  return new Promise((resolve) => {
+    const id = ++rpcId
+    const handler = (line) => {
+      let msg
+      try { msg = JSON.parse(line) } catch { return }
+      if (msg.id === id && msg.method === undefined) {
+        rl.off('line', handler)
+        if (elicitationLog) {
+          appendFileSync(elicitationLog, `${JSON.stringify({ session: s.id, result: msg.result, error: msg.error })}\n`)
+        }
+        resolve(msg.error !== undefined ? { error: msg.error } : { result: msg.result })
+      }
+    }
+    rl.on('line', handler)
+    const toolCallId = spec.toolCallId ?? `elicit_${++toolCallSeq}`
+    if (spec.reportToolCall !== false) {
+      update(s.id, {
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        name: 'ask_question',
+        title: 'Run ask_question',
+        kind: 'other',
+        rawInput: spec.rawInput ?? {},
+      })
+    }
+    send({
+      jsonrpc: '2.0',
+      id,
+      method: 'elicitation/create',
+      params: {
+        sessionId: spec.sessionIdOverride ?? s.id,
+        toolCallId,
+        mode: spec.mode ?? 'form',
+        message: spec.message ?? 'The agent has a question.',
+        ...(spec.requestedSchema !== undefined ? { requestedSchema: spec.requestedSchema } : {}),
+      },
+    })
+  })
+}
+
 async function runToolCall(s, name, args, opts = {}) {
   const toolCallId = opts.reuseId ?? `tc${++toolCallSeq}`
   s.lastToolCallId = toolCallId
@@ -359,8 +401,18 @@ function beginPlanPart(s, part) {
  */
 async function runPlanStage(s, stage) {
   let text = ''
-  for (let part = stage; part !== undefined; part = part.tool ? part.afterTool : undefined) {
+  for (let part = stage; part !== undefined; part = (part.tool || part.elicitation) ? part.afterTool : undefined) {
     beginPlanPart(s, part)
+    if (part.preText !== undefined) {
+      update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part.preText } })
+    }
+    if (part.elicitation !== undefined) {
+      const response = await askElicitation(s, part.elicitation)
+      if (s.cancelled) return { stopReason: 'cancelled' }
+      if (part.text === undefined && !Array.isArray(part.chunks) && part.afterTool === undefined) {
+        text += `ELICITATION=${JSON.stringify(response)}`
+      }
+    }
     if (Array.isArray(part.builtins)) {
       for (const b of part.builtins) {
         const res = await runBuiltinCall(s, b)
@@ -575,7 +627,7 @@ rl.on('line', async (line) => {
   if (method === undefined) return
   try {
     if (method === 'initialize') {
-      if (initLog) appendFileSync(initLog, `${JSON.stringify({ clientInfo: params?.clientInfo })}\n`)
+      if (initLog) appendFileSync(initLog, `${JSON.stringify({ clientInfo: params?.clientInfo, clientCapabilities: params?.clientCapabilities })}\n`)
       return send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } }, agentInfo: { name: 'fake-agy', version: '0.0.1' } } })
     }
     if (method === 'session/new') {

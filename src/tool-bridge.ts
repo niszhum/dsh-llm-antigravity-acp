@@ -190,6 +190,7 @@ const READ_ONLY_BUILTIN_TOOLS = new Set([
   'search_web',
   'list_resources',
   'read_resource',
+  'ask_question',
 ])
 
 const EDIT_BUILTIN_TOOLS = new Set([

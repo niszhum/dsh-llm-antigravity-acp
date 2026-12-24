@@ -8,7 +8,10 @@
  */
 
 import type { Readable, Writable } from 'node:stream'
+import type { AcpElicitationRequest, AcpElicitationResult } from './elicitation.ts'
 import { JsonRpcPeer, JsonRpcRemoteError } from './jsonrpc.ts'
+
+export type { AcpElicitationRequest, AcpElicitationResult }
 
 /** Minimal handle of a spawned ACP process. */
 export interface AcpChild {
@@ -28,7 +31,8 @@ export type AcpSpawner = (argv: readonly string[], cwd: string, env?: Readonly<N
 /** Per-session observer of agent notifications and requests. */
 export interface AcpSessionListener {
   onUpdate(update: AcpSessionUpdate): void
-  onPermission?(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
+  onPermission?(request: AcpPermissionRequest): AcpPermissionOutcome | Promise<AcpPermissionOutcome | undefined> | undefined
+  onElicitation?(request: AcpElicitationRequest): AcpElicitationResult | Promise<AcpElicitationResult | undefined> | undefined
 }
 
 /** File or resource location reported on an ACP tool call. */
@@ -192,7 +196,7 @@ export class AcpProcess {
     })
     this.initializeResult = await peer.request<Record<string, unknown>>('initialize', {
       protocolVersion: 1,
-      clientCapabilities: {},
+      clientCapabilities: { elicitation: { form: {} } },
       clientInfo: { name: this.options.clientName, version: this.options.clientVersion },
     }, { timeoutMs })
   }
@@ -324,13 +328,31 @@ export class AcpProcess {
     this.listeners.get(record.sessionId)?.onUpdate(record.update)
   }
 
-  private onRequest(method: string, params: unknown): unknown {
+  private onRequest(method: string, params: unknown): Promise<unknown> | unknown {
     if (method === 'session/request_permission') {
       const request = params as AcpPermissionRequest
       const outcome = this.listeners.get(request.sessionId)?.onPermission?.(request)
+      if (outcome !== undefined && typeof (outcome as PromiseLike<unknown>).then === 'function') {
+        return Promise.resolve(outcome).then(resolved => ({ outcome: resolved ?? { outcome: 'cancelled' } }))
+      }
       return { outcome: outcome ?? { outcome: 'cancelled' } }
     }
-    // File-system, terminal, and elicitation capabilities are not advertised.
+    if (method === 'elicitation/create') {
+      const request = params as AcpElicitationRequest
+      const handler = this.listeners.get(request.sessionId)?.onElicitation
+      if (handler === undefined) {
+        this.options.log?.(`acp: refused agent request ${method}`)
+        throw new JsonRpcRemoteError(method, { code: -32601, message: `${method} is not supported by DeepSeek Harness` })
+      }
+      return Promise.resolve(handler(request)).then((result) => {
+        if (result === undefined) {
+          this.options.log?.(`acp: refused agent request ${method}`)
+          throw new JsonRpcRemoteError(method, { code: -32601, message: `${method} is not supported for this session` })
+        }
+        return result
+      })
+    }
+    // File-system and terminal capabilities are not advertised.
     this.options.log?.(`acp: refused agent request ${method}`)
     throw new JsonRpcRemoteError(method, { code: -32601, message: `${method} is not supported by DeepSeek Harness` })
   }

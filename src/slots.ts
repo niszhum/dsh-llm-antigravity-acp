@@ -12,7 +12,7 @@ import type { CatalogModel } from './catalog.ts'
 import type { SubscriptionTier } from './cloudcode.ts'
 import type { Effort, EngineMode } from './config.ts'
 import { readCachedPlan } from './plan-cache.ts'
-import type { PreflightResult } from './preflight.ts'
+import type { LoginChannel, PreflightResult } from './preflight.ts'
 
 /** Everything owned by one account: its sandbox, its preflight facts, and its ACP front. */
 export interface AccountSlot {
@@ -33,6 +33,10 @@ export interface AccountSlot {
   readyAt: number
   /** Signed-in address read from this account's own credential store. */
   email: string | undefined
+  /** Login channel of the stored credential (`unified` for 2.40+ OAuth, `legacy` otherwise). */
+  authChannel: LoginChannel | undefined
+  /** Both unified and legacy credentials exist in this account's own storage. */
+  dualChannel: boolean
   /** Authoritative subscription tier from `loadCodeAssist`. */
   subscriptionTier: SubscriptionTier | undefined
   /** Human-readable plan name from `loadCodeAssist`. */
@@ -76,6 +80,8 @@ export function newSlot(layout: AccountLayout): AccountSlot {
     error: undefined,
     readyAt: 0,
     email: undefined,
+    authChannel: undefined,
+    dualChannel: false,
     subscriptionTier: plan?.subscriptionTier,
     subscriptionName: plan?.subscriptionName,
     availableModels: undefined,

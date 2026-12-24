@@ -173,6 +173,34 @@ export function agyAtLeast(version: string | undefined, minimum: readonly [numbe
     || (major === minMajor && (minor > minMinor || (minor === minMinor && patch >= minPatch)))
 }
 
+/** Interactive sign-in channel of the official CLI. */
+export type LoginChannel = 'unified' | 'legacy'
+
+/** Whether the installed CLI supports the unified (`agy login --no-browser`) sign-in. */
+export function supportsUnifiedLogin(version: string | undefined): boolean {
+  return agyAtLeast(version, [1, 5, 28]) === true
+}
+
+/**
+ * Arguments that start the official CLI's interactive sign-in for one channel.
+ * Modern CLIs use `agy login --no-browser`; older ones fall back to `acp --login`,
+ * which only supports the legacy channel.
+ * @param binary - `agy` executable path.
+ * @param version - CLI version text.
+ * @param channel - requested login channel.
+ * @returns the argv and the channel the CLI will actually sign in.
+ */
+export function loginArgs(
+  binary: string,
+  version: string | undefined,
+  channel: LoginChannel = 'unified',
+): { argv: string[]; channel: LoginChannel } {
+  if (supportsUnifiedLogin(version)) {
+    return { argv: [binary, 'login', '--no-browser'], channel }
+  }
+  return { argv: [binary, 'acp', '--login'], channel: 'legacy' }
+}
+
 /** Unlike print mode, the dedicated quota command never initiates interactive OAuth. */
 export function usageCommand(binary: string, version: string | undefined): string[] {
   return agyAtLeast(version, [1, 5, 22])

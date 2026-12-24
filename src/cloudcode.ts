@@ -21,8 +21,8 @@
 import { accountEnv, proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
 import { EFFORTS, type Effort } from './config.ts'
-import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
-import { usageCommand, type CommandRunner } from './preflight.ts'
+import { decodeStoredCredential, readStoredCredential } from './credential.ts'
+import { usageCommand, type CommandRunner, type LoginChannel } from './preflight.ts'
 import type { QuotaBucket, QuotaGroup } from './quota.ts'
 
 /** Normalized subscription tier of an Antigravity account. */
@@ -34,8 +34,8 @@ export const CLOUD_CODE_HOSTS = [
   'https://daily-cloudcode-pa.sandbox.googleapis.com',
 ] as const
 
-/** Official Hub egress User-Agent matching installed Antigravity 2.29.0 (`cl=1013060670`). */
-export const OFFICIAL_HUB_USER_AGENT = 'antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)'
+/** Official Hub egress User-Agent matching installed Antigravity 2.42.0 (`cl=1047352452`). */
+export const OFFICIAL_HUB_USER_AGENT = 'antigravity/hub/2.42.0 (aidev_client; os_type=darwin; arch=arm64; cl=1047352452)'
 
 const TOKEN_REFRESH_SKEW_MS = 5 * 60_000
 const REQUEST_TIMEOUT_MS = 15_000
@@ -47,6 +47,16 @@ export interface StoredOAuthCredential {
   refreshToken?: string
   expiryMs?: number
   email?: string
+  /** Unified (2.40+) login blob rather than the legacy channel. */
+  unified?: boolean
+  /** Upstream auth method recorded by the CLI (`oauth-personal`, `gcp`, `enterprise`, ...). */
+  authMethod?: string
+  /** CLI writer id recorded alongside the token. */
+  writerId?: string
+  /** Upstream user tier recorded alongside the token. */
+  userTier?: string
+  /** Whether this credential is a GCP / enterprise TOS login. */
+  isGcpTos?: boolean
 }
 
 /** HTTP response shape for injectable Cloud Code transport. */
@@ -75,6 +85,20 @@ export interface CloudCodeInspection {
   maxTokensByModel: Record<string, number>
   disabledModels: string[]
   argonSharedWithGemini: boolean
+}
+
+/**
+ * Raised when the CLI's own credential renewal was rejected by OAuth
+ * (`unauthorized_client`, `invalid_grant`, `invalid_client`): the stored login
+ * is no longer usable and the account owner has to sign in again.
+ */
+export class AuthRejectedError extends Error {
+  readonly code = 'AUTH_REJECTED'
+  /** @param message - upstream rejection text. */
+  constructor(message: string) {
+    super(message)
+    this.name = 'AuthRejectedError'
+  }
 }
 
 function orderedHosts(unhealthyUntil: Map<string, number>, now = Date.now()): string[] {
@@ -110,7 +134,10 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
  * @param raw - raw string from `security find-generic-password` or token file.
  * @returns decoded credential, or undefined when malformed or missing tokens.
  */
-export function parseStoredOAuthCredential(raw: string): StoredOAuthCredential | undefined {
+export function parseStoredOAuthCredential(
+  raw: string,
+  meta?: { channel?: LoginChannel },
+): StoredOAuthCredential | undefined {
   const jsonText = decodeStoredCredential(raw)
   if (jsonText === undefined) return undefined
   try {
@@ -129,14 +156,41 @@ export function parseStoredOAuthCredential(raw: string): StoredOAuthCredential |
     } else if (typeof inner.expires_at === 'number' && Number.isFinite(inner.expires_at)) {
       expiryMs = inner.expires_at > 1e12 ? inner.expires_at : inner.expires_at * 1000
     }
-    const email = typeof outer.id_token_email === 'string' && outer.id_token_email.trim().length > 0
+    let email = typeof outer.id_token_email === 'string' && outer.id_token_email.trim().length > 0
       ? outer.id_token_email.trim()
       : (typeof outer.email === 'string' && outer.email.trim().length > 0 ? outer.email.trim() : undefined)
+    if (email === undefined && typeof outer.id_token === 'string') {
+      const segment = outer.id_token.split('.')[1]
+      if (segment !== undefined && segment.length > 0) {
+        try {
+          const claims = asRecord(JSON.parse(Buffer.from(segment, 'base64url').toString('utf8')))
+          if (typeof claims?.email === 'string' && claims.email.trim().length > 0) email = claims.email.trim()
+        } catch {
+          // A malformed id_token claim leaves the email absent.
+        }
+      }
+    }
+    const unified = outer.unified === true || meta?.channel === 'unified'
+    const authMethod = typeof outer.auth_method === 'string' && outer.auth_method.trim().length > 0
+      ? outer.auth_method.trim()
+      : undefined
+    const writerId = typeof outer.writer_id === 'string' && outer.writer_id.trim().length > 0
+      ? outer.writer_id.trim()
+      : undefined
+    const userTier = typeof outer.user_tier === 'string' && outer.user_tier.trim().length > 0
+      ? outer.user_tier.trim()
+      : undefined
+    const isGcpTos = outer.is_gcp_tos === true || authMethod === 'gcp' || authMethod === 'enterprise'
     return {
       accessToken,
       ...(refreshToken !== undefined ? { refreshToken } : {}),
       ...(expiryMs !== undefined ? { expiryMs } : {}),
       ...(email !== undefined ? { email } : {}),
+      ...(unified ? { unified: true } : {}),
+      ...(authMethod !== undefined ? { authMethod } : {}),
+      ...(writerId !== undefined ? { writerId } : {}),
+      ...(userTier !== undefined ? { userTier } : {}),
+      ...(isGcpTos ? { isGcpTos: true } : {}),
     }
   } catch {
     return undefined
@@ -155,8 +209,13 @@ export async function readAccountOAuthCredential(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
 ): Promise<StoredOAuthCredential | undefined> {
-  const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
-  return raw === undefined ? undefined : parseStoredOAuthCredential(raw)
+  const read = await readStoredCredential(
+    { ...layout, env: accountEnv(layout, platform) },
+    run,
+    platform,
+    (blob) => parseStoredOAuthCredential(blob) !== undefined,
+  )
+  return read === undefined ? undefined : parseStoredOAuthCredential(read.raw, { channel: read.channel })
 }
 
 /**
@@ -215,12 +274,19 @@ function renewOnce(options: {
     attempted = true
     try {
       const result = await options.runCommand(usageCommand(options.binary, options.version), 45_000, options.env)
-      if (result.code !== 0) return undefined
+      if (result.code !== 0) {
+        const text = `${result.stdout}\n${result.stderr}`.trim()
+        if (/\b(?:unauthorized_client|invalid_grant|invalid_client)\b/i.test(text)) {
+          throw new AuthRejectedError(text || 'Antigravity OAuth refresh was rejected.')
+        }
+        return undefined
+      }
       const fresh = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
       if (!fresh?.accessToken || fresh.accessToken === previous.accessToken) return undefined
       if (previous.email && fresh.email !== previous.email) return undefined
       return fresh.accessToken
-    } catch {
+    } catch (error) {
+      if (error instanceof AuthRejectedError) throw error
       return undefined
     }
   }
@@ -352,6 +418,7 @@ export function parseLoadCodeAssist(body: unknown): {
   projectId?: string
   subscriptionTier: SubscriptionTier
   subscriptionName?: string
+  isWorkspaceUser?: boolean
 } {
   const data = asRecord(body)
   if (data === undefined) return { subscriptionTier: 'FREE' }
@@ -391,6 +458,7 @@ export function parseLoadCodeAssist(body: unknown): {
     ...(projectId !== undefined ? { projectId } : {}),
     subscriptionTier,
     subscriptionName,
+    ...(data.isWorkspaceUser === true ? { isWorkspaceUser: true } : {}),
   }
 }
 
@@ -913,11 +981,13 @@ async function postWithFallback(
   transport: CloudCodeTransport,
   unhealthyUntil: Map<string, number>,
   env?: NodeJS.ProcessEnv,
+  extraHeaders?: Record<string, string>,
 ): Promise<CloudCodeHttpResponse> {
-  const headers = {
+  const headers: Record<string, string> = {
     authorization: `Bearer ${accessToken}`,
     'content-type': 'application/json',
     'user-agent': OFFICIAL_HUB_USER_AGENT,
+    ...extraHeaders,
   }
   const body = JSON.stringify(payload)
   const hosts = orderedHosts(unhealthyUntil)
@@ -1014,6 +1084,24 @@ export function parseVerificationRequired(body: unknown): { message: string, ver
 }
 
 /**
+ * Whether upstream rejected the request because the account's billing track
+ * (consumer vs. legacy/GCP) did not match the credential's login channel.
+ * A `VALIDATION_REQUIRED` demand is never a track mismatch.
+ * @param res - upstream HTTP response.
+ * @returns true when retrying with the opposite `x-aicode-account-track` may succeed.
+ */
+export function isTrackMismatchError(res: CloudCodeHttpResponse): boolean {
+  if (res.status !== 403 && res.status !== 400) return false
+  if (parseVerificationRequired(res.body) !== undefined) return false
+  const text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body ?? '')
+  return /\b(?:GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT|UNSUPPORTED_CLIENT|SUBSCRIPTION_REQUIRED|PERMISSION_DENIED)\b/i.test(text)
+}
+
+function trackHeaders(enabled: boolean): Record<string, string> | undefined {
+  return enabled ? { 'x-aicode-account-track': 'consumer' } : undefined
+}
+
+/**
  * Read only the subscription plan (`loadCodeAssist`). Quota windows stay on
  * `agy -p /usage`. The caller caches the result; this function does not.
  * @param options - account layout, environment, command runner, and optional transport override.
@@ -1045,6 +1133,7 @@ export async function readSubscriptionPlan(options: {
   }
   if (accessToken.length === 0) return undefined
 
+  let useConsumerTrack = cred.unified === true && cred.isGcpTos !== true
   let loadRes = await postWithFallback(
     '/v1internal:loadCodeAssist',
     accessToken,
@@ -1052,6 +1141,7 @@ export async function readSubscriptionPlan(options: {
     transport,
     unhealthyHosts,
     options.env,
+    trackHeaders(useConsumerTrack),
   )
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
     const refreshed = await renew()
@@ -1064,7 +1154,24 @@ export async function readSubscriptionPlan(options: {
         transport,
         unhealthyHosts,
         options.env,
+        trackHeaders(useConsumerTrack),
       )
+    }
+  }
+  if (isTrackMismatchError(loadRes)) {
+    const flipped = !useConsumerTrack
+    const retried = await postWithFallback(
+      '/v1internal:loadCodeAssist',
+      accessToken,
+      { metadata: { ideType: 'ANTIGRAVITY' } },
+      transport,
+      unhealthyHosts,
+      options.env,
+      trackHeaders(flipped),
+    )
+    if (retried.status >= 200 && retried.status < 300) {
+      useConsumerTrack = flipped
+      loadRes = retried
     }
   }
   if (loadRes.status === 403) {
@@ -1112,6 +1219,7 @@ export async function inspectCloudCodeAccount(options: {
   }
   if (accessToken.length === 0) return undefined
 
+  let useConsumerTrack = cred.unified === true && cred.isGcpTos !== true
   let loadRes = await postWithFallback(
     '/v1internal:loadCodeAssist',
     accessToken,
@@ -1119,6 +1227,7 @@ export async function inspectCloudCodeAccount(options: {
     transport,
     unhealthyHosts,
     options.env,
+    trackHeaders(useConsumerTrack),
   )
   // Retry once on 401 if a refresh token is available.
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
@@ -1132,7 +1241,24 @@ export async function inspectCloudCodeAccount(options: {
         transport,
         unhealthyHosts,
         options.env,
+        trackHeaders(useConsumerTrack),
       )
+    }
+  }
+  if (isTrackMismatchError(loadRes)) {
+    const flipped = !useConsumerTrack
+    const retried = await postWithFallback(
+      '/v1internal:loadCodeAssist',
+      accessToken,
+      { metadata: { ideType: 'ANTIGRAVITY' } },
+      transport,
+      unhealthyHosts,
+      options.env,
+      trackHeaders(flipped),
+    )
+    if (retried.status >= 200 && retried.status < 300) {
+      useConsumerTrack = flipped
+      loadRes = retried
     }
   }
   if (loadRes.status === 401) {
@@ -1143,14 +1269,41 @@ export async function inspectCloudCodeAccount(options: {
     ? parseLoadCodeAssist(loadRes.body)
     : { subscriptionTier: 'FREE' as SubscriptionTier }
 
+  const quotaConsumerTrack = tierInfo.projectId === 'aicode-consumers'
+    ? true
+    : (tierInfo.isWorkspaceUser === true || tierInfo.subscriptionTier === 'ENTERPRISE')
+      ? false
+      : useConsumerTrack
   const projectPayload: Record<string, unknown> = tierInfo.projectId !== undefined
     ? { project: tierInfo.projectId }
     : {}
 
-  const [summaryRes, modelsRes] = await Promise.all([
-    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env),
-    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env),
+  let [summaryRes, modelsRes] = await Promise.all([
+    postWithFallback('/v1internal:retrieveUserQuotaSummary', accessToken, projectPayload, transport, unhealthyHosts, options.env, trackHeaders(quotaConsumerTrack)),
+    postWithFallback('/v1internal:fetchAvailableModels', accessToken, projectPayload, transport, unhealthyHosts, options.env, trackHeaders(quotaConsumerTrack)),
   ])
+  if (isTrackMismatchError(summaryRes)) {
+    summaryRes = await postWithFallback(
+      '/v1internal:retrieveUserQuotaSummary',
+      accessToken,
+      projectPayload,
+      transport,
+      unhealthyHosts,
+      options.env,
+      trackHeaders(!quotaConsumerTrack),
+    )
+  }
+  if (isTrackMismatchError(modelsRes)) {
+    modelsRes = await postWithFallback(
+      '/v1internal:fetchAvailableModels',
+      accessToken,
+      projectPayload,
+      transport,
+      unhealthyHosts,
+      options.env,
+      trackHeaders(!quotaConsumerTrack),
+    )
+  }
 
   // A verification demand shows up on `retrieveUserQuotaSummary` (and sometimes
   // `loadCodeAssist`) while `fetchAvailableModels` still answers 200, so check

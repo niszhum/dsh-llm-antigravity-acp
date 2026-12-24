@@ -284,16 +284,28 @@ test('readAccountEmail unlocks the sandboxed keychain first and skips a keychain
   assert.deepEqual(calls[1].env, { HOME: work.homeDir })
 })
 
-test('readAccountEmail never unlocks or scopes HOME for the machine account', async () => {
-  const [system] = buildLayouts({ home: join(mkdtempSync(join(tmpdir(), 'agy-accounts-')), 'base'), accounts: [systemAccount()] })
+test('readAccountEmail never unlocks or scopes HOME for the machine account', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-accounts-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const [system] = buildLayouts({ home: join(root, 'base'), accounts: [systemAccount()] })
+  const isolated = { ...system, homeDir: join(root, 'machine-home') }
   const calls = []
   const run = async (argv, timeoutMs, env) => {
     calls.push({ argv: [...argv], timeoutMs, env })
     return { code: 1, stdout: '', stderr: 'not found' }
   }
-  assert.equal(await readAccountEmail(system, run, 'darwin'), undefined)
+  assert.equal(await readAccountEmail(isolated, run, 'darwin'), undefined)
   assert.deepEqual(calls, [{
     argv: ['security', 'find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+    timeoutMs: 10_000,
+    env: undefined,
+  }])
+  mkdirSync(join(isolated.homeDir, '.gemini'), { recursive: true })
+  writeFileSync(join(isolated.homeDir, '.gemini', 'antigravity-unified-session'), '1')
+  calls.length = 0
+  assert.equal(await readAccountEmail(isolated, run, 'darwin'), undefined)
+  assert.deepEqual(calls, [{
+    argv: ['security', 'find-generic-password', '-s', 'gemini', '-a', 'antigravity-unified', '-w'],
     timeoutMs: 10_000,
     env: undefined,
   }])

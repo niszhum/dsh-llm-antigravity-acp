@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
-import type { AcpConfigOption, AcpPermissionOutcome, AcpPermissionRequest, AcpProcess, AcpSessionListener } from './acp-process.ts'
+import type { AcpConfigOption, AcpElicitationRequest, AcpElicitationResult, AcpPermissionOutcome, AcpPermissionRequest, AcpProcess, AcpSessionListener } from './acp-process.ts'
 import { nearestEffort } from './catalog.ts'
 import { EFFORTS, type Effort, type EngineMode } from './config.ts'
 import type { AcpTurn } from './conversation.ts'
@@ -71,6 +71,10 @@ export interface Conversation {
   advertisedToolNames: Set<string>
   knownTools: Map<string, string>
   toolNames: Set<string>
+  /** Whether the active DSH request exposes `ask_user_question` for elicitation bridging. */
+  askUserQuestionAvailable: boolean
+  /** Whether the active DSH `ask_user_question` tool uses the timed schema (`timeout` parameter). */
+  askUserQuestionTimed: boolean
   /** Tool calls the agent reported via `session/update` — the only trusted permission source. */
   reportedToolCalls: Map<string, ReportedToolCall>
   /** True while this conversation is being acquired or its session is opening; never evicted as idle. */
@@ -319,6 +323,7 @@ export interface BridgeMountPort {
   registerTenant(tenantKey: string, conv: Conversation): void
   observeConfigOptions(options: AcpConfigOption[]): void
   permission(request: AcpPermissionRequest): AcpPermissionOutcome | undefined
+  elicitation?(request: AcpElicitationRequest): AcpElicitationResult | Promise<AcpElicitationResult | undefined> | undefined
   warn(message: string): void
 }
 
@@ -353,6 +358,7 @@ export function mountBridge(conv: Conversation, port: BridgeMountPort): BridgeMo
       conv.turn?.onUpdate(update)
     },
     onPermission: request => port.permission(request),
+    ...(port.elicitation !== undefined ? { onElicitation: request => port.elicitation?.(request) } : {}),
   }
   const mode = port.engineMode ?? conv.engineMode ?? 'bridge'
   const cloak = port.promptCloak ?? conv.promptCloak ?? false

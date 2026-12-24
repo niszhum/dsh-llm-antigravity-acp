@@ -2859,3 +2859,130 @@ test('AccountsPanel and QuotaPill render dedicated Google Business / Teams / Ent
   assert.doesNotMatch(textOf(dialog), /读取中…/)
   pillView.unmount()
 })
+
+test('SettingsCard renders Unified/Legacy/Dual channel badges, Upgrade 2.40+ CTA, Re-login alert, and keeps upgrade ticket open until baseline changes', async () => {
+  const loginCalls = []
+  let pollAccounts = [
+    {
+      id: 'acc-legacy',
+      label: 'Legacy Account',
+      system: false,
+      enabled: true,
+      state: 'ready',
+      sessions: 0,
+      email: 'same@example.com',
+      authChannel: 'legacy',
+    },
+    {
+      id: 'acc-unified',
+      label: 'Unified Account',
+      system: false,
+      enabled: true,
+      state: 'ready',
+      sessions: 0,
+      email: 'uni@example.com',
+      authChannel: 'unified',
+    },
+    {
+      id: 'acc-dual',
+      label: 'Dual Account',
+      system: false,
+      enabled: true,
+      state: 'ready',
+      sessions: 0,
+      email: 'dual@example.com',
+      authChannel: 'unified',
+      dualChannel: true,
+    },
+    {
+      id: 'acc-relogin',
+      label: 'Expired Account',
+      system: false,
+      enabled: true,
+      state: 'error',
+      sessions: 0,
+      email: 'expired@example.com',
+      authChannel: 'legacy',
+      reloginRequired: true,
+    },
+  ]
+
+  const { registered, mount, intervals } = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      status: async () => ({
+        state: 'ready',
+        version: '1.6.3',
+        contextWindow: 786_432,
+        configuredContextWindow: 0,
+        defaultEffort: 'high',
+        longDecodeContinuations: 3,
+        accounts: pollAccounts,
+      }),
+      accounts: async () => pollAccounts,
+      login: async (req) => {
+        loginCalls.push(req)
+        return {
+          accountId: req.accountId,
+          channel: req.channel || 'unified',
+          url: `https://accounts.google.com/o/oauth2/auth?channel=${req.channel || 'unified'}`,
+          command: req.channel === 'legacy' ? 'AGY_UNIFIED_LOGIN=0 agy login --no-browser' : 'agy login --no-browser',
+        }
+      },
+    },
+  })
+
+  const slot = registered.get('settings.section')
+  const view = mount(slot.Component, slot.meta.inject())
+  await flush()
+
+  const cards = () => findAll(view.tree, (n) => n.props && 'data-agy-account' in n.props)
+  assert.equal(cards().length, 4)
+
+  // Verify channel badges
+  assert.equal(findOne(cards()[0], (n) => n.props && n.props['data-agy-channel'] === 'legacy')?.children[0], '旧版')
+  assert.equal(findOne(cards()[1], (n) => n.props && n.props['data-agy-channel'] === 'unified')?.children[0], 'Unified 2.40+')
+  assert.equal(findOne(cards()[2], (n) => n.props && n.props['data-agy-channel'] === 'dual')?.children[0], '双通道')
+
+  // Verify reloginRequired badge + inline alert panel on acc-relogin
+  assert.ok(findOne(cards()[3], (n) => n.props && n.props['data-agy-relogin'] === 'required'))
+  assert.ok(findOne(cards()[3], (n) => n.props && n.props['data-agy-relogin'] === 'panel'))
+
+  // Click Upgrade 2.40+ on acc-legacy -> opens Unified ticket
+  const upgradeBtn = findOne(cards()[0], (n) => n.tag === 'button' && textOf(n) === '升级 2.40+')
+  assert.ok(upgradeBtn, 'legacy signed-in account exposes Upgrade 2.40+ button')
+  upgradeBtn.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(loginCalls)), [{ accountId: 'acc-legacy', channel: 'unified' }])
+
+  let ticket = findOne(cards()[0], (n) => n.props && n.props['data-agy-ticket-channel'] === 'unified')
+  assert.ok(ticket, 'ticket must stay open even though acc-legacy already had an email')
+
+  // Clicking the already-active Unified tab must be a no-op; clicking Legacy switches channel
+  const unifiedTab = findOne(ticket, (n) => n.props && n.props['data-agy-channel-tab'] === 'unified')
+  const legacyTab = findOne(ticket, (n) => n.props && n.props['data-agy-channel-tab'] === 'legacy')
+  unifiedTab.props.onClick()
+  await flush()
+  assert.equal(loginCalls.length, 1, 'clicking already-active channel tab must not re-spawn login')
+  legacyTab.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(loginCalls[1])), { accountId: 'acc-legacy', channel: 'legacy' })
+  ticket = findOne(cards()[0], (n) => n.props && n.props['data-agy-ticket-channel'] === 'legacy')
+  assert.ok(ticket)
+
+  // Switch back to unified, then run polling interval with UNCHANGED account -> ticket MUST remain open
+  findOne(ticket, (n) => n.props && n.props['data-agy-channel-tab'] === 'unified').props.onClick()
+  await flush()
+  for (const timer of [...intervals]) timer.fn()
+  await flush()
+  assert.ok(findOne(cards()[0], (n) => n.props && n.props['data-agy-ticket-channel'] === 'unified'), 'polling unchanged same-email account must not auto-close upgrade ticket')
+
+  // Simulate terminal upgrade completing (same email, now unified + dualChannel) -> poll closes ticket with upgrade notice
+  pollAccounts = pollAccounts.map((a) => a.id === 'acc-legacy' ? { ...a, authChannel: 'unified', dualChannel: true } : a)
+  for (const timer of [...intervals]) timer.fn()
+  await flush()
+  assert.equal(findOne(cards()[0], (n) => n.props && 'data-agy-ticket-channel' in n.props), null)
+  assert.match(textOf(cards()[0]), /已升级 same@example\.com 到 Unified 通道/)
+
+  view.unmount()
+})
