@@ -2174,3 +2174,284 @@ test('MCP call parked during mirror-step steer image read preserves deferred ste
   assert.equal(rtB.status().activeTurns, 0, 'aborted async readImage must dropTurn and leave zero leaked active turns')
   assert.ok(harnessB.cancels.length >= 1, 'aborted async readImage must cancel the underlying ACP session')
 })
+
+test('agy 1.6.x one-shot schedule background handoff settles mirror, commits quiet wait_background, allows steering, and clears on completion', async () => {
+  // Part A: unit state machine for single-frame array content handoff + non-schedule false-positive guard
+  const tUnit = new AcpTurn('t_sched_unit', true, true)
+  const bgStates = []
+  tUnit.onBackgroundSubagent = a => bgStates.push(a)
+  // Non-object update.content (null / string) must never throw inside onUpdate
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'null_content', content: null })
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'str_content', content: 'raw' })
+  // read_file touching a file named schedule.ts must NOT be misclassified as schedule
+  tUnit.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'rf_sched',
+    name: 'read_file',
+    title: 'read_file (src/schedule.ts)',
+    status: 'in_progress',
+    content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: fake' } }],
+  })
+  assert.deepEqual(bgStates, [], 'read_file mentioning schedule.ts must not arm backgroundSubagentActive')
+  assert.equal(tUnit.inFlightNativeTools.has('rf_sched'), true, 'non-schedule tool stays inFlightNativeTools')
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'rf_sched', status: 'completed' })
+
+  // Single-frame schedule tool_call already carrying array-form handoff text settles immediately as background
+  tUnit.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'sched_one',
+    name: 'schedule',
+    title: 'Run schedule',
+    status: 'in_progress',
+    content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: task-7' } }],
+  })
+  assert.deepEqual(bgStates, [true])
+  assert.equal(tUnit.inFlightNativeTools.has('sched_one'), false, 'handed-off schedule must not stay in inFlightNativeTools')
+  const schedMirror = [...tUnit.mirrorCalls.values()].find(m => m.acpToolCallId === 'sched_one')
+  assert.ok(schedMirror?.settled, 'single-frame handed-off schedule mirror must settle immediately')
+  assert.equal((await schedMirror.result.promise).status, 'background')
+  assert.equal(tUnit.completedMirrors.has('sched_one'), false, 'background handoff must NOT record completedMirrors prematurely')
+  // Subsequent sparse in_progress heartbeat must not re-add to inFlightNativeTools
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_one', status: 'in_progress' })
+  assert.equal(tUnit.inFlightNativeTools.has('sched_one'), false)
+  // Coexisting invoke_subagent: completing inherited schedule records completedMirrors WITHOUT clearing backgroundSubagentActive while subagent lives
+  tUnit.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sub_coexist', name: 'invoke_subagent', title: 'worker', status: 'completed' })
+  const tUnit2 = new AcpTurn('t_sched_unit_2', true, true)
+  const bgStates2 = []
+  tUnit2.onBackgroundSubagent = a => bgStates2.push(a)
+  tUnit2.inheritNativeStateFrom(tUnit)
+  tUnit2.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_one', status: 'completed' })
+  assert.equal(tUnit2.completedMirrors.get('sched_one'), schedMirror.id, 'real ACP completed after background handoff must record completedMirrors across turn handoff')
+  assert.deepEqual(bgStates2, [], 'coexisting invoke_subagent keeps backgroundSubagentActive true')
+  tUnit2.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_coexist', status: 'failed' })
+  assert.deepEqual(bgStates2, [false], 'once all background tasks finish/fail, backgroundSubagentActive resets to false')
+
+  // Part A2: synchronous non-handoff schedule completion must NEVER leak backgroundSubagentActive;
+  // suppressIncomingUpdates === true still drains inFlightNativeTools on rawOutput handoff;
+  // parameterized title (`Run schedule: 10m`) is recognized and failed terminal wakes wait_background with 'failed'.
+  const tSync = new AcpTurn('t_sched_sync', true, true)
+  const syncBg = []
+  tSync.onBackgroundSubagent = a => syncBg.push(a)
+  tSync.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_sync', title: 'Run schedule: 10m', status: 'in_progress' })
+  assert.deepEqual(syncBg, [], 'plain in_progress schedule without handoff does not prematurely flip backgroundSubagentActive')
+  tSync.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_sync', status: 'completed' })
+  assert.deepEqual(syncBg, [], 'synchronous schedule completion without handoff must not leak backgroundSubagentActive')
+  assert.ok(tSync.completedMirrors.has('sched_sync'), 'synchronous schedule completion records completedMirrors')
+
+  const tSup = new AcpTurn('t_sched_suppress', true, true)
+  let settledCount = 0
+  const supBg = []
+  tSup.onNativeToolSettled = () => { settledCount++ }
+  tSup.onBackgroundSubagent = a => supBg.push(a)
+  tSup.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_sup', title: 'schedule (60s)', status: 'in_progress' })
+  assert.equal(tSup.inFlightNativeTools.has('sched_sup'), true)
+  tSup.suppressIncomingUpdates = true
+  tSup.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_sup',
+    status: 'in_progress',
+    rawOutput: { content: [{ type: 'text', text: 'Tool is running as a background task with task id: task-sup' }] },
+  })
+  assert.equal(tSup.inFlightNativeTools.has('sched_sup'), false, 'suppressIncomingUpdates must still drain inFlightNativeTools on schedule handoff')
+  assert.equal(settledCount, 1, 'onNativeToolSettled fires even while suppressIncomingUpdates is true')
+  assert.deepEqual(supBg, [], 'suppressIncomingUpdates keeps onBackgroundSubagent side-effect suppressed')
+  // Once suppression ends, a surviving background schedule reconciles backgroundSubagentActive to true and clears on terminal
+  tSup.suppressIncomingUpdates = false
+  assert.deepEqual(supBg, [true], 'unsuppressing reconciles surviving background schedule state')
+  tSup.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_sup', status: 'completed' })
+  assert.deepEqual(supBg, [true, false], 'completing reconciled schedule clears backgroundSubagentActive')
+  assert.ok(tSup.completedMirrors.has('sched_sup'), 'completing reconciled schedule records completedMirrors')
+
+  // Part A3: handoff arriving on a successor turn after turn handoff still records completedMirrors
+  const tPre = new AcpTurn('t_sched_pre', true, true)
+  tPre.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_xturn', title: 'Run schedule 10m', status: 'in_progress' })
+  const xMirror = [...tPre.mirrorCalls.values()].find(m => m.acpToolCallId === 'sched_xturn')
+  assert.ok(xMirror, 'Run schedule 10m creates a mirror call')
+  const tPost = new AcpTurn('t_sched_post', true, true)
+  const postBg = []
+  tPost.onBackgroundSubagent = a => postBg.push(a)
+  tPost.inheritNativeStateFrom(tPre)
+  tPost.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_xturn',
+    status: 'in_progress',
+    rawOutput: { output: { content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: task-deep' } }] } },
+  })
+  assert.deepEqual(postBg, [true], 'deep rawOutput handoff on successor turn arms backgroundSubagentActive')
+  assert.equal(tPost.inFlightNativeTools.has('sched_xturn'), false)
+  tPost.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_xturn', status: 'completed' })
+  assert.equal(tPost.completedMirrors.get('sched_xturn'), xMirror.id, 'completion on successor turn after late handoff still records completedMirrors')
+  assert.deepEqual(postBg, [true, false])
+
+  // Part A4: legacy completed-with-handoff frame stays idempotent on duplicate and clears on subsequent non-handoff terminal update
+  const tLeg = new AcpTurn('t_sched_legacy', true, true)
+  const legBg = []
+  tLeg.onBackgroundSubagent = a => legBg.push(a)
+  tLeg.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_leg', name: 'schedule', status: 'in_progress' })
+  tLeg.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_leg',
+    status: 'completed',
+    content: { type: 'text', text: 'Tool is running as a background task with task id: task-leg' },
+  })
+  assert.deepEqual(legBg, [true])
+  // Duplicate handoff frame must stay idempotent and not falsely wake/clear
+  tLeg.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_leg',
+    status: 'completed',
+    content: { type: 'text', text: 'Tool is running as a background task with task id: task-leg' },
+  })
+  assert.deepEqual(legBg, [true])
+  const legWait = tLeg.createBackgroundWaitCall('waiting')
+  tLeg.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_leg', status: 'completed' })
+  assert.deepEqual(legBg, [true, false], 'subsequent non-handoff terminal update clears legacy schedule from backgroundSubagentActive')
+  assert.equal((await legWait.result.promise).status, 'resumed')
+
+  // Part A5: refused background schedule maps to refused card title instead of resumed
+  const mirrorTool = createNativeMirrorTool(async () => ({ tool: 'wait_background', status: 'refused', summary: 'Scheduled background task refused.' }))
+  const refusedPres = mirrorTool.presentResult(
+    { tool: NATIVE_WAIT_TOOL_NAME },
+    { content: [{ type: 'text', text: 'Scheduled background task refused.' }], isError: false },
+  )
+  assert.equal(refusedPres.title, 'agy · background wait refused')
+
+  const tFail = new AcpTurn('t_sched_fail', true, true)
+  tFail.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'sched_f',
+    name: 'schedule',
+    title: 'Run schedule',
+    status: 'in_progress',
+    rawOutput: 'Tool is running as a background task with task id: task-f',
+  })
+  const waitCall = tFail.createBackgroundWaitCall('waiting')
+  tFail.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_f', status: 'failed' })
+  assert.equal((await waitCall.result.promise).status, 'failed', 'failed schedule wakes wait_background with failed status')
+
+  // Part B: full runtime flow — schedule starts in_progress, sparse update hands off to background,
+  // transitional prose commits via wait_background, user steers mid-wait without cancelling schedule,
+  // and schedule completion finishes cleanly.
+  let p1, p2
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'sched_bg', name: 'schedule', title: 'Run schedule', status: 'in_progress' })
+        // Sparse agy 1.6.x handoff update (keeps status: in_progress!)
+        setTimeout(() => {
+          entry.update({
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'sched_bg',
+            status: 'in_progress',
+            content: { type: 'text', text: 'Tool is running as a background task with task id: task-9' },
+          })
+          entry.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Timer scheduled.' } })
+          entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reminder armed for 10 minutes.' } })
+        }, 15)
+      } else if (prompts.length === 2) {
+        p2 = entry
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 10, totalTokens: 90 } })
+        entry.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Answering steer while timer sleeps.' } })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Got your mid-timer steer!' } })
+        entry.update({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_bg', status: 'completed' })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 12, totalTokens: 112 } })
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, {
+    host: { backgroundQuietCommitMs: 40, steerCoalesceMs: 10 },
+  })
+  const base = {
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'low',
+    sessionId: 'S-schedule-bg',
+    tools: [MIRROR_TOOL_SCHEMA],
+  }
+  const u1 = user('u1', 'Remind me in 10 minutes')
+  const uSteer = user('u2', 'Are you still awake?')
+
+  // Step 1: emits agy_native · schedule; handoff update settles it as 'background' without waiting 10 minutes
+  const s1 = await collect(adapter.stream({ ...base, messages: [u1] }))
+  assert.equal(finishOf(s1).reason.kind, 'tool-calls')
+  const c1 = toolCallsOf(s1)
+  assert.equal(c1.length, 1)
+  assert.equal(JSON.parse(c1[0].arguments).tool, 'schedule')
+  const o1 = await runtime.executeNativeMirrorTool(c1[0].id, JSON.parse(c1[0].arguments), undefined, 'S-schedule-bg')
+  assert.equal(o1.status, 'background')
+
+  // Step 2: transitional prose streams out and auto-commits via wait_background after 40ms quiet window
+  const msgs2 = [u1, assistantFrom('a1', s1), toolResultMsg('tr1', c1[0].id, o1)]
+  const s2 = await collect(adapter.stream({ ...base, messages: msgs2 }))
+  assert.equal(textOf(s2), 'Reminder armed for 10 minutes.')
+  assert.equal(finishOf(s2).reason.kind, 'tool-calls')
+  const c2 = toolCallsOf(s2)
+  assert.equal(JSON.parse(c2[0].arguments).tool, 'wait_background')
+
+  // User steers while wait_background is active -> yields immediately without cancelling session
+  const waitExec = runtime.executeNativeMirrorTool(c2[0].id, JSON.parse(c2[0].arguments), undefined, 'S-schedule-bg')
+  runtime.notifyNextStepInput('S-schedule-bg', [uSteer])
+  const o2 = await waitExec
+  assert.equal(o2.status, 'yielded')
+
+  // Step 3: concurrent prompt delivers steer and finishes cleanly
+  const msgs3 = [...msgs2, assistantFrom('a2', s2), toolResultMsg('tr2', c2[0].id, o2), uSteer]
+  const s3 = await collect(adapter.stream({ ...base, messages: msgs3 }))
+  assert.equal(finishOf(s3).reason.kind, 'stop')
+  assert.equal(textOf(s3), 'Got your mid-timer steer!')
+  assert.equal(harness.cancels.length, 0, 'mid-timer steer must not cancel the sleeping schedule')
+  assert.ok(p2 !== undefined)
+
+  // Part C: natural timer expiry (NO user steer) wakes wait_background automatically,
+  // records completedMirrors, resets backgroundSubagentActive, and streams the final reminder.
+  let naturalEntry
+  const natHarness = createMockAcpHarness({
+    onPrompt: (entry) => {
+      naturalEntry = entry
+      entry.update({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'sched_nat',
+        name: 'schedule',
+        title: 'Run schedule',
+        status: 'in_progress',
+        content: { type: 'text', text: 'Tool is running as a background task with task id: task-nat' },
+      })
+      entry.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Armed natural timer.' } })
+      entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Standing by for timer.' } })
+    },
+  })
+  const { runtime: natRt, adapter: natAd } = makeRuntime(natHarness, {
+    host: { backgroundQuietCommitMs: 40, steerCoalesceMs: 10 },
+  })
+  const natBase = {
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'low',
+    sessionId: 'S-schedule-natural',
+    tools: [MIRROR_TOOL_SCHEMA],
+  }
+  const n1 = await collect(natAd.stream({ ...natBase, messages: [u1] }))
+  const nc1 = toolCallsOf(n1)
+  const no1 = await natRt.executeNativeMirrorTool(nc1[0].id, JSON.parse(nc1[0].arguments), undefined, 'S-schedule-natural')
+  assert.equal(no1.status, 'background')
+  const nMsgs2 = [u1, assistantFrom('na1', n1), toolResultMsg('ntr1', nc1[0].id, no1)]
+  const n2 = await collect(natAd.stream({ ...natBase, messages: nMsgs2 }))
+  assert.equal(textOf(n2), 'Standing by for timer.')
+  const nc2 = toolCallsOf(n2)
+  assert.equal(JSON.parse(nc2[0].arguments).tool, 'wait_background')
+
+  // Simulate natural timer firing with zero user steer
+  const natWaitExec = natRt.executeNativeMirrorTool(nc2[0].id, JSON.parse(nc2[0].arguments), undefined, 'S-schedule-natural')
+  setTimeout(() => {
+    naturalEntry.update({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_nat', status: 'completed' })
+    naturalEntry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Time is up!' } })
+    naturalEntry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 90, outputTokens: 8, totalTokens: 98 } })
+  }, 15)
+  const no2 = await natWaitExec
+  assert.equal(no2.status, 'resumed')
+  const n3 = await collect(natAd.stream({ ...natBase, messages: [...nMsgs2, assistantFrom('na2', n2), toolResultMsg('ntr2', nc2[0].id, no2)] }))
+  assert.equal(finishOf(n3).reason.kind, 'stop')
+  assert.equal(textOf(n3), 'Time is up!')
+  assert.equal(natRt.conversations.get('S-schedule-natural|main')?.backgroundSubagentActive, false)
+})

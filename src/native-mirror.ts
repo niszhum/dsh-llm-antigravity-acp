@@ -198,6 +198,8 @@ export function createNativeMirrorTool(
           title = 'agy · interjection received, advancing step'
         } else if (result.isError || /\b(?:failed|error)\b/i.test(text)) {
           title = 'agy · background wait failed'
+        } else if (/\brefused\b/i.test(text)) {
+          title = 'agy · background wait refused'
         } else if (/\bcancel(?:led|ed)?\b|\babort(?:ed)?\b/i.test(text)) {
           title = 'agy · background wait cancelled'
         } else if (/\bcompleted\b/i.test(text)) {

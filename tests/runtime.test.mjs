@@ -670,7 +670,49 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
   assert.ok(replay.text.includes('OLD-4'))
   assert.match(replay.text, /Earlier 3 history messages omitted to fit the context replay budget/)
   const inputBytes = Buffer.byteLength(latest, 'utf8')
+  assert.ok(LOCKED_REPLAY_BUDGET_BYTES <= 145_000, 'locked replay budget stays safely below agy 1.6.3 ~148 KB USER_INPUT ceiling')
   assert.ok(Buffer.byteLength(replay.text, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES + inputBytes)
+
+  // A newest non-tool history message slightly above the 140 KB budget is truncated
+  // within budget rather than dropping all context on cold replay.
+  const hugeUser = user('u_big', `KEEP-PREFIX ${'a'.repeat(145_000)}`)
+  const blocks = await replayPrompt([user('u_old', 'older'), hugeUser], [user('u_now', 'short follow-up')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const historyBlock = blocks[0]?.type === 'text' ? blocks[0].text : ''
+  assert.ok(historyBlock.includes('KEEP-PREFIX'), 'oversized newest user message keeps its leading prefix within budget')
+  assert.ok(historyBlock.includes('[message truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(historyBlock, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // Oversized assistant message with short text + huge tool-call keeps both prose and truncated tool-call header/args.
+  const hugeToolArgs = JSON.stringify({ path: 'src/big.ts', content: `PAYLOAD-HEAD ${'b'.repeat(150_000)}` })
+  const mixedAssistant = assistant('a_mixed', [
+    { type: 'text', text: 'Writing large file now.' },
+    { type: 'tool-call', id: 'tc_big_1', name: 'write', arguments: hugeToolArgs },
+  ])
+  const mixedBlocks = await replayPrompt([user('u_prev', 'earlier'), mixedAssistant], [user('u_now2', 'continue')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const mixedHist = mixedBlocks[0]?.type === 'text' ? mixedBlocks[0].text : ''
+  assert.ok(mixedHist.includes('Writing large file now.'), 'mixed assistant keeps leading prose')
+  assert.ok(mixedHist.includes('<tool_call id="tc_big_1" name="mcp_dsh_write">'), 'mixed assistant preserves tool-call identity')
+  assert.ok(mixedHist.includes('PAYLOAD-HEAD'), 'mixed assistant keeps tool-call arguments prefix')
+  assert.ok(mixedHist.includes('[tool call arguments truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(mixedHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // Oversized pure tool-call assistant message (no prose) must not wipe out history.
+  const pureToolAssistant = assistant('a_pure_tool', [
+    { type: 'tool-call', id: 'tc_big_2', name: 'write', arguments: hugeToolArgs },
+  ])
+  const pureBlocks = await replayPrompt([user('u_prev2', 'earlier'), pureToolAssistant], [user('u_now3', 'next')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const pureHist = pureBlocks[0]?.type === 'text' ? pureBlocks[0].text : ''
+  assert.ok(pureHist.includes('<tool_call id="tc_big_2" name="mcp_dsh_write">'), 'pure tool-call assistant is truncated instead of dropped')
+  assert.ok(pureHist.includes('[tool call arguments truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(pureHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
+
+  // Oversized system message with cloak=true stays within budget and preserves an uncloaked truncation marker.
+  const hugeSystem = { id: 'sys_big', role: 'system', content: [{ type: 'text', text: 'system prompt words '.repeat(9_000) }] }
+  const sysBlocks = await replayPrompt([user('u_prev3', 'earlier'), hugeSystem], [user('u_now4', 'go')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES, true)
+  const sysHist = sysBlocks[0]?.type === 'text' ? sysBlocks[0].text : ''
+  assert.ok(sysHist.includes('<system_update>\n'))
+  assert.ok(sysHist.includes('\n[message truncated to fit the context replay budget]\n</system_update>'), 'cloaked system truncation keeps clean marker')
+  assert.ok(Buffer.byteLength(sysHist, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
 })
 
 test('live configure updates context window, default effort, and long-decode continuations immediately', async () => {

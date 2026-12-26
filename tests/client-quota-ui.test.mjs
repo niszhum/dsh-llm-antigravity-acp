@@ -255,7 +255,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen, parameterSlot = true } = {}) {
+function loadClientPlugin({ language = 'zh-CN', remoteService, remoteServiceKey = 'remote.antigravityAcp', remoteServices, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen, parameterSlot = true } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -415,7 +415,9 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () 
       fn()
     },
     get(key) {
-      if (key === 'remote.antigravityAcp' && remoteReady()) return service
+      if (!remoteReady()) return undefined
+      if (remoteServices && Object.hasOwn(remoteServices, key)) return remoteServices[key]
+      if (key === remoteServiceKey) return service
       return undefined
     },
     inject(_deps, cb) {
@@ -1490,7 +1492,7 @@ test('AccountsPanel renders account cards, forwards SmallButton style, and suppo
   view.unmount()
 })
 
-test('the sign-in ticket copies its link and terminal command from their own rows', async () => {
+test('the sign-in ticket copies its link from its own row and omits the terminal command box', async () => {
   const writes = []
   const url = 'https://accounts.google.com/o/oauth2/auth?client_id=abc&code_challenge=xyz'
   const command = 'HOME=/tmp/acc-qih25eai /usr/local/bin/agy acp --login'
@@ -1512,21 +1514,19 @@ test('the sign-in ticket copies its link and terminal command from their own row
   findOne(view.tree, (n) => n.tag === 'button' && textOf(n) === '登录').props.onClick()
   await flush()
 
-  // Each read-only line is its own flex row: the text keeps the free width and
-  // the copy control keeps its own, so a long URL never pushes it out of view.
+  // The sign-in link keeps its own copyable flex row; the terminal command box is omitted.
   const rows = findAll(view.tree, (n) => n.props && 'data-agy-ticket' in n.props)
-  assert.deepEqual(rows.map((n) => n.props['data-agy-ticket']), ['link', 'command'])
+  assert.deepEqual(rows.map((n) => n.props['data-agy-ticket']), ['link'])
   assert.equal(rows.every((n) => n.props.className === 'dsh-agy-ticket-row'), true)
   const copyButtons = findAll(view.tree, (n) => n.tag === 'button' && n.props['data-agy-copy'] !== undefined)
-  assert.deepEqual(copyButtons.map((n) => n.props['data-agy-copy']), ['link', 'command'])
-  assert.deepEqual(copyButtons.map((n) => n.props['aria-label']), ['复制授权链接', '复制终端命令'])
+  assert.deepEqual(copyButtons.map((n) => n.props['data-agy-copy']), ['link'])
+  assert.deepEqual(copyButtons.map((n) => n.props['aria-label']), ['复制授权链接'])
   assert.ok(findOne(rows[0], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'link'),
     'the link row owns the link copy action')
-  assert.ok(findOne(rows[1], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'command'),
-    'the command row owns the command copy action')
+  assert.equal(findOne(view.tree, (n) => n.props && n.props.className === 'dsh-agy-ticket-command'), null,
+    'the terminal command box is not rendered')
 
-  // Copying is per line, reports success on the button itself, and never
-  // disturbs the surrounding card.
+  // Copying reports success on the button itself and never disturbs the surrounding card.
   findOne(rows[0], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'link').props.onClick()
   await flush()
   assert.deepEqual(writes, [url])
@@ -1536,11 +1536,6 @@ test('the sign-in ticket copies its link and terminal command from their own row
   assert.equal(copied.props.title, '已复制')
   assert.ok(findOne(copied, (n) => n.props && n.props.className === 'dsh-agy-check'),
     'the copied state swaps in the check glyph')
-
-  findOne(view.tree, (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'command').props.onClick()
-  await flush()
-  assert.deepEqual(writes, [url, command])
-  assert.equal(findOne(view.tree, (n) => n.props && n.props.className === 'dsh-agy-ticket-command').props.children[0], command)
   assert.ok(findOne(view.tree, (n) => n.tag === 'input' && n.props['aria-label'] === '授权码'),
     'the paste field survives the added controls')
 
@@ -2983,6 +2978,214 @@ test('SettingsCard renders Unified/Legacy/Dual channel badges, Upgrade 2.40+ CTA
   await flush()
   assert.equal(findOne(cards()[0], (n) => n.props && 'data-agy-ticket-channel' in n.props), null)
   assert.match(textOf(cards()[0]), /已升级 same@example\.com 到 Unified 通道/)
+
+  view.unmount()
+})
+
+test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy dot key, preferring colon key', async () => {
+  // 1. DSH 0.4 colon-only key works for both call() and statusNow()
+  let colonStatusCalls = 0
+  const colonEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServiceKey: 'remote:antigravityAcp',
+    remoteService: {
+      status: async () => {
+        colonStatusCalls++
+        return {
+          state: 'ready',
+          version: '1.6.3',
+          contextWindow: 786_432,
+          configuredContextWindow: 0,
+          defaultEffort: 'high',
+          longDecodeContinuations: 3,
+          accounts: [],
+        }
+      },
+      quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
+    },
+  })
+  const colonSlot = colonEnv.registered.get('settings.section')
+  const colonProps = colonSlot.meta.inject()
+  const bootCalls = colonStatusCalls
+  const statusNowResult = await colonProps.client.statusNow()
+  assert.equal(statusNowResult.version, '1.6.3')
+  const statusCallResult = await colonProps.client.status()
+  assert.equal(statusCallResult.version, '1.6.3')
+  assert.equal(colonStatusCalls - bootCalls, 2)
+
+  // 2. When both colon and dot keys exist, colon key takes precedence
+  let preferred = ''
+  const dualEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServices: {
+      'remote:antigravityAcp': {
+        status: async () => {
+          preferred = 'colon'
+          return { state: 'ready', version: '1.6.3-colon', accounts: [] }
+        },
+      },
+      'remote.antigravityAcp': {
+        status: async () => {
+          preferred = 'dot'
+          return { state: 'ready', version: '1.6.3-dot', accounts: [] }
+        },
+      },
+    },
+  })
+  const dualProps = dualEnv.registered.get('settings.section').meta.inject()
+  const dualRes = await dualProps.client.statusNow()
+  assert.equal(preferred, 'colon')
+  assert.equal(dualRes.version, '1.6.3-colon')
+
+  // 3. When colon key holds an incomplete placeholder lacking the target method, fall back to dot key
+  let fallbackUsed = false
+  let quotaFallbackUsed = false
+  const partialEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServices: {
+      'remote:antigravityAcp': {},
+      'remote.antigravityAcp': {
+        status: async () => {
+          fallbackUsed = true
+          return { state: 'ready', version: '1.6.3-dot-fallback', accounts: [] }
+        },
+        quota: async () => {
+          quotaFallbackUsed = true
+          return { status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }
+        },
+      },
+    },
+  })
+  const partialProps = partialEnv.registered.get('settings.section').meta.inject()
+  const partialRes = await partialProps.client.statusNow()
+  assert.equal(fallbackUsed, true)
+  assert.equal(partialRes.version, '1.6.3-dot-fallback')
+  const partialQuota = await partialProps.client.quota()
+  assert.equal(quotaFallbackUsed, true)
+  assert.equal(partialQuota.status, 'ok')
+})
+
+test('SettingsCard and AccountsPanel render weekly warmup toggle, group pills, Timer idle badge, and manual warmup actions', async () => {
+  const patches = []
+  const warmupCalls = []
+  let state = {
+    state: 'ready',
+    version: '1.6.3',
+    contextWindow: 512_000,
+    configuredContextWindow: 0,
+    contextSource: 'official',
+    defaultEffort: 'high',
+    longDecodeContinuations: 3,
+    degradeAction: 'truncation',
+    engineMode: 'native',
+    promptCloak: true,
+    quotaSource: 'cli',
+    quotaSwitchThreshold: 5,
+    weeklyWarmup: false,
+    weeklyWarmupGroups: ['gemini', 'argon', 'claude'],
+    quotaWarmupRunning: false,
+    models: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+    availableModels: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', enabled: true }],
+    visibleModels: [],
+    efforts: ['low', 'high'],
+    liveSessions: 0,
+    activeTurns: 0,
+    accounts: [
+      {
+        id: 'acc-1',
+        label: 'Primary',
+        system: false,
+        enabled: true,
+        home: '',
+        env: {},
+        homeDir: '/tmp/acc-1/home',
+        geminiDir: '/tmp/acc-1/gemini',
+        state: 'idle',
+        cooldowns: [],
+        sessions: 0,
+        email: 'primary@example.com',
+        weeklyWarmupPending: ['claude'],
+        contextWindow: 0,
+        visibleModels: [],
+        priority: 1,
+        weight: 1,
+        proxyUrl: '',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    ],
+  }
+  const env = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServiceKey: 'remote:antigravityAcp',
+    remoteService: {
+      status: async () => JSON.parse(JSON.stringify(state)),
+      accounts: async () => JSON.parse(JSON.stringify(state.accounts)),
+      quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
+      configure: async (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch }
+        return JSON.parse(JSON.stringify(state))
+      },
+      quotaWarmup: async (req) => {
+        warmupCalls.push(req)
+        state = {
+          ...state,
+          accounts: state.accounts.map((a) => ({ ...a, weeklyWarmupPending: undefined })),
+          lastQuotaWarmup: { triggeredAt: new Date(FIXED_NOW).toISOString(), mode: req?.accountId ? 'manual-account' : 'manual-all', warmed: 1, skipped: 0, failed: 0, items: [] },
+        }
+        return state.lastQuotaWarmup
+      },
+    },
+  })
+  const slot = env.registered.get('settings.section')
+  const view = env.mount(slot.Component, slot.meta.inject())
+  await flush()
+
+  // Weekly warmup row renders with default Off; group pills hidden until enabled
+  const rowBtn = findOne(view.tree, (n) => n.tag === 'button' && n.props?.['data-interactive'] === 'true' && /7天周配额预热/.test(textOf(n)))
+  assert.ok(rowBtn, 'weekly warmup choice row renders')
+  assert.match(textOf(rowBtn), /关闭/)
+  assert.equal(findOne(view.tree, (n) => n.props?.['data-agy-warmup-groups'] === 'true'), null)
+
+  // Account card shows Timer idle badge ("待预热") and per-account Warmup button ("预热")
+  assert.ok(findOne(view.tree, (n) => n.props?.['data-agy-warmup-pending'] === 'claude'))
+  const accWarmBtn = findOne(view.tree, (n) => n.props?.['data-agy-action'] === 'warmup-account')
+  assert.ok(accWarmBtn)
+
+  // Expand weekly warmup choice row and turn On
+  rowBtn.props.onClick()
+  await flush()
+  const onOption = findOne(view.tree, (n) => n.tag === 'button' && n.props?.className?.includes('dsh-agy-option') && /开启/.test(textOf(n)))
+  assert.ok(onOption)
+  onOption.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches[0])), { weeklyWarmup: true })
+
+  // Group pills now appear; unchecking argon updates weeklyWarmupGroups
+  const argonPill = findOne(view.tree, (n) => n.props?.['data-agy-warmup-group'] === 'argon')
+  assert.ok(argonPill)
+  assert.equal(argonPill.props['aria-pressed'], true)
+  argonPill.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches[1])), { weeklyWarmupGroups: ['gemini', 'claude'] })
+
+  // Pool-wide Warmup all -> inline confirm -> Confirm warmup calls quotaWarmup({})
+  const warmupAllBtn = findOne(view.tree, (n) => n.props?.['data-agy-action'] === 'warmup-all')
+  assert.ok(warmupAllBtn)
+  warmupAllBtn.props.onClick()
+  await flush()
+  const confirmBtn = findOne(view.tree, (n) => n.props?.['data-agy-action'] === 'confirm-warmup-all')
+  assert.ok(confirmBtn, 'inline confirmation bar renders before triggering pool-wide warmup')
+  confirmBtn.props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(warmupCalls[0])), {})
+  assert.match(textOf(findOne(view.tree, (n) => n.props?.['data-agy-warmup-banner'])), /已预热 1 个周配额组/)
+  assert.equal(findOne(view.tree, (n) => n.props?.['data-agy-warmup-pending']), null, 'pending badge clears after status refresh')
+
+  // Single-account warmup button calls quotaWarmup({ accountId: 'acc-1' })
+  findOne(view.tree, (n) => n.props?.['data-agy-action'] === 'warmup-account').props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(warmupCalls[1])), { accountId: 'acc-1' })
 
   view.unmount()
 })
